@@ -101,3 +101,12 @@ func TestEmptyEnhancedFanOutConsumerARN(t *testing.T) {
 		NewKinesisClientLibConfig("app", "stream", "us-west-2", "worker").WithEnhancedFanOutConsumerARN("")
 	})
 }
+
+func TestWithMaxLeasesToStealAtOneTime(t *testing.T) {
+	kclConfig := NewKinesisClientLibConfig("appName", "StreamName", "us-west-2", "workerId")
+	assert.Equal(t, 0, kclConfig.MaxLeasesToStealAtOneTime, "default: no cap beyond the share")
+
+	assert.Equal(t, 3, kclConfig.WithMaxLeasesToStealAtOneTime(3).MaxLeasesToStealAtOneTime)
+	assert.Equal(t, 0, kclConfig.WithMaxLeasesToStealAtOneTime(0).MaxLeasesToStealAtOneTime, "0 is valid")
+	assert.Panics(t, func() { kclConfig.WithMaxLeasesToStealAtOneTime(-1) })
+}
