@@ -36,6 +36,17 @@ if enableStealing and current['ClaimRequest'] and current['ClaimRequest'] ~= '' 
   end
 end
 
+-- Timestamps are RFC3339Nano in UTC, which drops trailing zeros from the
+-- fraction ("...:00Z", "...:00.1Z"), so they don't sort as strings: pad the
+-- fraction to 9 digits before comparing. Values stored in either form work.
+local function sortableTime(t)
+  local base, frac = string.match(t, '^(.-)%.(%d+)Z$')
+  if base then
+    return base .. '.' .. frac .. string.rep('0', 9 - #frac) .. 'Z'
+  end
+  return (string.gsub(t, 'Z$', '.000000000Z'))
+end
+
 -- Check if lease is held by someone else and not expired
 local assignedTo = current['AssignedTo']
 local leaseTimeout = current['LeaseTimeout']
@@ -43,11 +54,11 @@ local leaseTimeout = current['LeaseTimeout']
 if assignedTo and assignedTo ~= '' and leaseTimeout and leaseTimeout ~= '' then
   if assignedTo ~= newAssignTo then
     if enableStealing then
-      if nowUTC < leaseTimeout and not isClaimExpired then
+      if sortableTime(nowUTC) < sortableTime(leaseTimeout) and not isClaimExpired then
         return 'LEASE_NOT_ACQUIRED:current lease timeout not yet expired'
       end
     else
-      if nowUTC < leaseTimeout then
+      if sortableTime(nowUTC) < sortableTime(leaseTimeout) then
         return 'LEASE_NOT_ACQUIRED:current lease timeout not yet expired'
       end
     end

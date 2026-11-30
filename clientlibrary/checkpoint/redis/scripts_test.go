@@ -156,3 +156,46 @@ func TestCheckpointSequence_WritesOnlyTheCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, isMember)
 }
+
+// runGetLease runs the GetLease script with a given "now", so the lease-expiry
+// comparison can be tested at exact timestamps.
+func runGetLease(t *testing.T, cp *RedisCheckpoint, shardID, worker string, now time.Time) string {
+	t.Helper()
+	keys := []string{cp.shardKey(shardID), cp.registryKey()}
+	args := []interface{}{worker, now.Add(time.Minute).Format(time.RFC3339Nano), shardID,
+		now.Format(time.RFC3339Nano), "0", "0", "", ""}
+	res, err := cp.getLeaseScript.Run(context.Background(), cp.scripter, keys, args...).Result()
+	require.NoError(t, err)
+	return res.(string)
+}
+
+// RFC3339Nano drops trailing zeros, so "...:00.1Z" sorts before "...:00Z" as
+// a string although it is later. The lease-expiry check must compare times.
+func TestGetLeaseScript_ComparesLeaseTimeoutsChronologically(t *testing.T) {
+	second := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		leaseTimeout, now time.Time
+		acquired          bool
+	}{
+		"expired on the second, now 100ms later":   {second, second.Add(100 * time.Millisecond), true},
+		"expires 100ms after now on the second":    {second.Add(100 * time.Millisecond), second, false},
+		"expired, both with fractions":             {second.Add(120 * time.Millisecond), second.Add(500 * time.Millisecond), true},
+		"held, both with fractions":                {second.Add(500 * time.Millisecond), second.Add(120 * time.Millisecond), false},
+		"expired a second ago, both on the second": {second, second.Add(time.Second), true},
+		"held until exactly now":                   {second, second, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp, _ := newMiniredisCheckpointer(t)
+			storeShard(t, cp, "s1", "AssignedTo", "worker-2", "LeaseTimeout", tc.leaseTimeout.Format(time.RFC3339Nano))
+
+			res := runGetLease(t, cp, "s1", "worker-1", tc.now)
+			if tc.acquired {
+				assert.Equal(t, "OK", res)
+				assert.Equal(t, "worker-1", stored(t, cp, "s1")["AssignedTo"])
+			} else {
+				assert.Contains(t, res, "LEASE_NOT_ACQUIRED")
+				assert.Equal(t, "worker-2", stored(t, cp, "s1")["AssignedTo"])
+			}
+		})
+	}
+}
