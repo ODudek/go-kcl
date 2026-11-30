@@ -326,6 +326,14 @@ func checkIsValueNotEmpty(key string, value string) {
 	}
 }
 
+// checkIsValueNotNegative makes sure the value is zero or positive.
+func checkIsValueNotNegative(key string, value int) {
+	if value < 0 {
+		// There is no point to continue for incorrect configuration. Fail fast!
+		log.Panicf("Non-negative value expected for %v, actual: %v", key, value)
+	}
+}
+
 // checkIsValuePositive makes sure the value is possitive.
 func checkIsValuePositive(key string, value int) {
 	if value <= 0 {

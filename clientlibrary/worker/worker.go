@@ -248,7 +248,7 @@ func (w *Worker) eventLoop() {
 	first, acquired := true, false
 	for {
 		shardSyncSleep := nextLoopDelayMillis(w.kclConfig, first, acquired)
-		first, acquired = false, false
+		first = false
 
 		select {
 		case <-*w.stop:
@@ -261,6 +261,9 @@ func (w *Worker) eventLoop() {
 		var ok bool
 		foundShards, ok = w.syncShards(foundShards, shardSyncSleep)
 		if !ok {
+			// Keep the short delay while a claim is pending, so a failed shard
+			// sync doesn't push the claimed shard back a full ShardSyncInterval.
+			acquired = w.wantsQuickLoop(false)
 			continue
 		}
 
@@ -486,6 +489,11 @@ func nextLoopDelayMillis(cfg *config.KinesisClientLibConfiguration, first, acqui
 //
 // MaxLeasesToStealAtOneTime caps the claims in flight; 0 means no cap beyond
 // the share.
+//
+// Because the share is rounded down, a worker above the rounded-up share is
+// not relieved while every other worker sits exactly at the rounded-down one:
+// with 10 shards over 4 workers, 4/2/2/2 is stable. That's hard to reach in
+// practice, and the next worker that joins evens it out.
 func (w *Worker) rebalance() error {
 	log := w.kclConfig.Logger
 
@@ -527,6 +535,12 @@ func (w *Worker) rebalance() error {
 	// How many shards each other worker would still have once the shards
 	// claimed from it (by this worker or anyone else) move away, and which of
 	// its shards can still be claimed.
+	//
+	// Any claim on these shards is live: a claim only expires once the lease
+	// itself has been expired for LeaseStealingClaimTimeoutMillis (see
+	// IsClaimRequestExpired), and a shard with an expired lease is free, so
+	// activeWorkers doesn't list it under any worker. A claimer that dies
+	// therefore leaves a free shard behind, which acquireLeases picks up.
 	remaining := map[string]int{}
 	claimable := map[string][]*par.ShardStatus{}
 	for worker, shards := range workers {
@@ -566,8 +580,12 @@ func (w *Worker) rebalance() error {
 		if err := w.checkpointer.ClaimShard(shard, w.workerID); err != nil {
 			// The shard changed since it was read (a checkpoint, a renewal or
 			// another worker's claim): try another one, up to the deficit.
+			// It is counted as leaving the victim anyway: if another worker
+			// claimed it, it is; if the owner only checkpointed, this pass
+			// claims one too few and the next one corrects it.
 			if errors.As(err, &chk.ErrLeaseNotAcquired{}) {
 				log.Debugf("Could not claim shard %s: %+v", shard.ID, err)
+				remaining[victim]--
 				deficit++
 				continue
 			}

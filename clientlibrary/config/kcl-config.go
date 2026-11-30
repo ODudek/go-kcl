@@ -175,6 +175,14 @@ func (c *KinesisClientLibConfiguration) WithMaxLeasesForWorker(n int) *KinesisCl
 	return c
 }
 
+// WithMaxLeasesToStealAtOneTime caps the lease-stealing claims this worker has in flight at one time, pending
+// claims included. 0 means no cap beyond the worker's share of the shards; a negative value is rejected.
+func (c *KinesisClientLibConfiguration) WithMaxLeasesToStealAtOneTime(n int) *KinesisClientLibConfiguration {
+	checkIsValueNotNegative("MaxLeasesToStealAtOneTime", n)
+	c.MaxLeasesToStealAtOneTime = n
+	return c
+}
+
 // WithIdleTimeBetweenReadsInMillis sets how long the consumer sleeps when no records are returned.
 // This value is only used when no records are returned; when records are present, the next
 // batch is fetched immediately. Setting this too high may cause the consumer to fall behind.

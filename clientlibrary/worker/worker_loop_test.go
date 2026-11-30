@@ -447,15 +447,17 @@ func TestRebalance_SkipsShardsClaimedByAnotherWorker(t *testing.T) {
 }
 
 // A claim lost to a concurrent change (checkpoint, renewal, other claim) is
-// skipped and another shard is claimed instead, up to the deficit.
+// skipped and another shard is claimed instead, up to the deficit. The lost
+// shard is counted as leaving the victim, so the pass never takes the victim
+// below its share, at the cost of claiming one too few when the owner only
+// checkpointed; the next pass makes up for it.
 func TestRebalance_TriesAnotherShardWhenAClaimIsLost(t *testing.T) {
-	cp := &fakeCheckpointer{lostClaims: map[string]bool{"s1": true, "s2": true}}
-	w := newRebalanceWorker(cp, ownedShards("worker-2", "s1", "s2", "s3", "s4", "s5", "s6")...)
+	cp := &fakeCheckpointer{lostClaims: map[string]bool{"s1": true}}
+	w := newRebalanceWorker(cp, ownedShards("worker-2", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8")...)
 
 	require.NoError(t, w.rebalance())
-	assert.Len(t, cp.claims, 3)
 	assert.NotContains(t, cp.claims, "s1")
-	assert.NotContains(t, cp.claims, "s2")
+	assert.Len(t, cp.claims, 3, "share 4 of 8: s1 counts as gone, so worker-2 gives 3 more and keeps 4")
 }
 
 func TestRebalance_ExpiredLeaseCountsAsFreeNotAsAWorker(t *testing.T) {
