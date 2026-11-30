@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-11-30
+
+### Fixed
+
+- `TestRebalance_TriesAnotherShardWhenAClaimIsLost` no longer fails about half the time. `rebalance()` picks shards at random, so the test's lost claim on `s1` was tried in only about half the runs; when it wasn't, the test expected 3 claims instead of the correct 4. The test now repeats the scenario until `s1` is tried and checks each run. No library code changes.
+
 ## [0.7.0] - 2026-11-30
 
 ### Upgrade notes

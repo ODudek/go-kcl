@@ -179,6 +179,8 @@ type fakeCheckpointer struct {
 	// lostClaims makes ClaimShard fail for these shards, as a checkpointer
 	// does when the lease changed since it was read.
 	lostClaims map[string]bool
+	// lost records the ClaimShard calls that failed because of lostClaims.
+	lost []string
 }
 
 func (f *fakeCheckpointer) Init() error                               { return nil }
@@ -220,6 +222,7 @@ func (f *fakeCheckpointer) RemoveLeaseOwner(string) error        { return nil }
 func (f *fakeCheckpointer) GetLeaseOwner(string) (string, error) { return "", nil }
 func (f *fakeCheckpointer) ClaimShard(s *par.ShardStatus, w string) error {
 	if f.lostClaims[s.ID] {
+		f.lost = append(f.lost, s.ID)
 		return chk.ErrLeaseNotAcquired{Cause: "lease changed"}
 	}
 	f.claims = append(f.claims, s.ID)
@@ -452,12 +455,25 @@ func TestRebalance_SkipsShardsClaimedByAnotherWorker(t *testing.T) {
 // below its share, at the cost of claiming one too few when the owner only
 // checkpointed; the next pass makes up for it.
 func TestRebalance_TriesAnotherShardWhenAClaimIsLost(t *testing.T) {
-	cp := &fakeCheckpointer{lostClaims: map[string]bool{"s1": true}}
-	w := newRebalanceWorker(cp, ownedShards("worker-2", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8")...)
+	// rebalance picks shards at random, so whether s1 is tried at all varies
+	// from run to run: repeat until the lost claim has been hit, checking the
+	// outcome of every run.
+	triedS1 := false
+	for run := 0; run < 100 && !triedS1; run++ {
+		cp := &fakeCheckpointer{lostClaims: map[string]bool{"s1": true}}
+		w := newRebalanceWorker(cp, ownedShards("worker-2", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8")...)
 
-	require.NoError(t, w.rebalance())
-	assert.NotContains(t, cp.claims, "s1")
-	assert.Len(t, cp.claims, 3, "share 4 of 8: s1 counts as gone, so worker-2 gives 3 more and keeps 4")
+		require.NoError(t, w.rebalance())
+		require.NotContains(t, cp.claims, "s1")
+		if len(cp.lost) == 0 {
+			require.Len(t, cp.claims, 4, "share 4 of 8: s1 not tried, worker-2 gives 4")
+			continue
+		}
+		triedS1 = true
+		require.Equal(t, []string{"s1"}, cp.lost)
+		require.Len(t, cp.claims, 3, "share 4 of 8: s1 counts as gone, so worker-2 gives 3 more and keeps 4")
+	}
+	assert.True(t, triedS1, "the lost claim on s1 was never tried")
 }
 
 func TestRebalance_ExpiredLeaseCountsAsFreeNotAsAWorker(t *testing.T) {
