@@ -83,9 +83,16 @@ func (sc *commonShardConsumer) releaseLease(shard string) {
 }
 
 // isShardClaimed reports whether a lease renewal failed because another worker
-// has a live claim on the shard: lease stealing is handing it over.
+// has a live claim on the shard: lease stealing is handing it over. The
+// checkpointers return ErrShardClaimed as a plain message, so wrapped errors
+// are unwrapped and compared by message.
 func isShardClaimed(err error) bool {
-	return err != nil && err.Error() == chk.ErrShardClaimed
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err.Error() == chk.ErrShardClaimed {
+			return true
+		}
+	}
+	return false
 }
 
 // handOverClaimedShard shuts the record processor down with ZOMBIE once
@@ -95,17 +102,13 @@ func isShardClaimed(err error) bool {
 // and releases the lease, and the claimer takes the shard on its next
 // acquireLeases pass.
 //
-// If the lease has already expired (the consumer noticed the claim late, e.g.
-// after a slow batch), the claimer may own the shard by now, so the processor
-// isn't shut down: a checkpoint then could overwrite the new owner's progress
-// (Redis doesn't reject it), and the release could remove its lease.
+// If the claim is noticed late (e.g. after a slow batch), the lease may have
+// expired and the claimer may own the shard by now. Shutdown is still called,
+// so the processor can release its resources; a checkpoint it makes then fails
+// with ErrLeaseNotAcquired (both checkpointers only write while this worker
+// holds the lease), and the release leaves the new owner's lease alone.
 func (sc *commonShardConsumer) handOverClaimedShard(recordCheckpointer kcl.IRecordProcessorCheckpointer) {
-	log := sc.kclConfig.Logger
-	if !time.Now().Before(sc.shard.GetLeaseTimeout()) {
-		log.Infof("Shard %s was claimed by another worker and its lease has expired, releasing it without Shutdown", sc.shard.ID)
-		return
-	}
-	log.Infof("Shard %s was claimed by another worker, handing it over", sc.shard.ID)
+	sc.kclConfig.Logger.Infof("Shard %s was claimed by another worker, handing it over", sc.shard.ID)
 	sc.recordProcessor.Shutdown(&kcl.ShutdownInput{ShutdownReason: kcl.ZOMBIE, Checkpointer: recordCheckpointer})
 }
 

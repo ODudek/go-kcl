@@ -30,6 +30,9 @@ package dynamodb
 
 import (
 	"context"
+	"fmt"
+	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -46,6 +49,43 @@ type mockDynamoDB struct {
 	conditionalExpression     string
 	expressionAttributeValues map[string]types.AttributeValue
 	updateInput               *dynamodb.UpdateItemInput
+	// onPutItem, if set, runs before a PutItem is applied, e.g. to simulate a
+	// concurrent change.
+	onPutItem func()
+}
+
+var placeholderRE = regexp.MustCompile(`:[A-Za-z0-9_]+`)
+
+// validateExpressionValues rejects what DynamoDB rejects with a
+// ValidationException: an empty (non-nil) ExpressionAttributeValues, a
+// placeholder without a value, and a value no expression uses.
+func validateExpressionValues(values map[string]types.AttributeValue, expressions ...*string) error {
+	if values != nil && len(values) == 0 {
+		return fmt.Errorf("ValidationException: ExpressionAttributeValues must not be empty")
+	}
+	used := map[string]bool{}
+	for _, e := range expressions {
+		for _, p := range placeholderRE.FindAllString(aws.ToString(e), -1) {
+			used[p] = true
+		}
+	}
+	var missing, unused []string
+	for p := range used {
+		if _, ok := values[p]; !ok {
+			missing = append(missing, p)
+		}
+	}
+	for p := range values {
+		if !used[p] {
+			unused = append(unused, p)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(unused)
+	if len(missing) > 0 || len(unused) > 0 {
+		return fmt.Errorf("ValidationException: missing values %v, unused values %v", missing, unused)
+	}
+	return nil
 }
 
 func (m *mockDynamoDB) Scan(ctx context.Context, params *dynamodb.ScanInput, optFns ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error) {
@@ -66,6 +106,12 @@ func (m *mockDynamoDB) CreateTable(ctx context.Context, params *dynamodb.CreateT
 }
 
 func (m *mockDynamoDB) PutItem(ctx context.Context, params *dynamodb.PutItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	if err := validateExpressionValues(params.ExpressionAttributeValues, params.ConditionExpression); err != nil {
+		return nil, err
+	}
+	if m.onPutItem != nil {
+		m.onPutItem()
+	}
 	item := params.Item
 
 	if shardID, ok := item[chk.LeaseKeyKey]; ok {
@@ -108,6 +154,9 @@ func (m *mockDynamoDB) GetItem(ctx context.Context, params *dynamodb.GetItemInpu
 }
 
 func (m *mockDynamoDB) UpdateItem(ctx context.Context, params *dynamodb.UpdateItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	if err := validateExpressionValues(params.ExpressionAttributeValues, params.UpdateExpression, params.ConditionExpression); err != nil {
+		return nil, err
+	}
 	m.updateInput = params
 
 	// Apply "REMOVE a, b SET c = :x, d = :y" (clauses in any order, keywords in

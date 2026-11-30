@@ -63,6 +63,7 @@ type RedisCheckpoint struct {
 	getLeaseScript         *redis.Script
 	claimShardScript       *redis.Script
 	removeLeaseOwnerScript *redis.Script
+	checkpointScript       *redis.Script
 }
 
 // NewRedisCheckpoint creates a new Redis-backed checkpointer.
@@ -83,6 +84,7 @@ func NewRedisCheckpoint(kclConfig *config.KinesisClientLibConfiguration, redisCf
 		getLeaseScript:         redis.NewScript(scriptGetLeaseSrc),
 		claimShardScript:       redis.NewScript(scriptClaimShardSrc),
 		removeLeaseOwnerScript: redis.NewScript(scriptRemoveLeaseOwnerSrc),
+		checkpointScript:       redis.NewScript(scriptCheckpointSrc),
 	}
 }
 
@@ -219,29 +221,30 @@ func (c *RedisCheckpoint) GetLease(shard *par.ShardStatus, newAssignTo string) e
 	}
 }
 
-// CheckpointSequence writes a checkpoint at the designated sequence ID.
+// CheckpointSequence writes the shard's checkpoint (and parent shard ID, if
+// any), only while this worker holds the lease, like the DynamoDB checkpointer:
+// a worker that has lost the shard gets ErrLeaseNotAcquired, so it can't write
+// its checkpoint over the new owner's or put itself back as the owner. The
+// lease owner, lease timeout and a pending claim are left as they are.
 func (c *RedisCheckpoint) CheckpointSequence(shard *par.ShardStatus) error {
-	leaseTimeout := shard.GetLeaseTimeout().UTC().Format(time.RFC3339Nano)
+	keys := []string{c.shardKey(shard.ID), c.registryKey()}
+	args := []interface{}{c.kclConfig.WorkerID, shard.ID, shard.GetCheckpoint(), shard.ParentShardId}
 
-	fields := []interface{}{
-		chk.LeaseKeyKey, shard.ID,
-		chk.SequenceNumberKey, shard.GetCheckpoint(),
-		chk.LeaseOwnerKey, shard.GetLeaseOwner(),
-		chk.LeaseTimeoutKey, leaseTimeout,
-	}
-
-	if shard.ParentShardId != "" {
-		fields = append(fields, chk.ParentShardIdKey, shard.ParentShardId)
-	}
-
-	if err := c.client.HSet(context.Background(), c.shardKey(shard.ID), fields...).Err(); err != nil {
+	result, err := c.checkpointScript.Run(context.Background(), c.scripter, keys, args...).Result()
+	if err != nil {
 		return fmt.Errorf("checkpoint sequence failed: %w", err)
 	}
 
-	if err := c.client.SAdd(context.Background(), c.registryKey(), shard.ID).Err(); err != nil {
-		return fmt.Errorf("shard registry add failed: %w", err)
+	resultStr, ok := result.(string)
+	if !ok {
+		return fmt.Errorf("unexpected checkpoint result type: %T", result)
 	}
-
+	if strings.HasPrefix(resultStr, "CONDITIONAL_CHECK_FAILED:") {
+		return chk.ErrLeaseNotAcquired{Cause: fmt.Sprintf("checkpoint not written: shard %s is no longer leased to worker %s", shard.ID, c.kclConfig.WorkerID)}
+	}
+	if resultStr != "OK" {
+		return fmt.Errorf("unexpected checkpoint result: %s", resultStr)
+	}
 	return nil
 }
 

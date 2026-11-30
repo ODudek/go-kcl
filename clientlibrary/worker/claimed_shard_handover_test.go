@@ -270,10 +270,11 @@ func TestFanOutConsumer_RefreshLease(t *testing.T) {
 }
 
 // A claim noticed after the lease has expired (e.g. after a slow batch): the
-// claimer may own the shard by now, so the processor isn't shut down and can't
-// checkpoint over the new owner's progress.
-func TestHandOverClaimedShard_SkipsShutdownOnceTheLeaseHasExpired(t *testing.T) {
-	cp := &handOverCheckpointer{claimed: true}
+// processor is still shut down, so it can release its resources, but the
+// checkpoint it makes is refused because the lease has moved, so it can't
+// overwrite the new owner's progress.
+func TestHandOverClaimedShard_LateCheckpointIsRefused(t *testing.T) {
+	cp := &handOverCheckpointer{claimed: true, released: true} // the lease has moved on
 	rp := &shutdownProcessor{last: aws.String("seq-9")}
 	sc := newFanOutConsumer(cp, rp, handOverConfig())
 	sc.shard.SetLeaseTimeout(time.Now().Add(-time.Second))
@@ -281,7 +282,8 @@ func TestHandOverClaimedShard_SkipsShutdownOnceTheLeaseHasExpired(t *testing.T) 
 	_, done, err := sc.refreshLease(NewRecordProcessorCheckpoint(sc.shard, cp))
 	require.NoError(t, err)
 	assert.True(t, done, "the consumer stops and releases the lease")
-	assert.Empty(t, rp.reasons, "no Shutdown(ZOMBIE) once the lease has expired")
+	assert.Equal(t, []kcl.ShutdownReason{kcl.ZOMBIE}, rp.reasons)
+	assert.ErrorAs(t, rp.err, &chk.ErrLeaseNotAcquired{})
 	assert.Empty(t, cp.checkpoints)
 }
 

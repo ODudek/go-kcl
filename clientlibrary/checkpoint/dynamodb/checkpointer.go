@@ -208,7 +208,7 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 	}
 
 	// The item is replaced, so it must carry the checkpoint. A renewal writes
-	// this worker's own, which is the latest. An acquisition keeps the one just
+	// this worker's in-memory one, as before. An acquisition keeps the one just
 	// read: the in-memory one was fetched earlier in acquireLeases and may
 	// predate the previous owner's last checkpoint (e.g. the one it made in
 	// Shutdown(ZOMBIE) before releasing a claimed shard). The write is then
@@ -219,12 +219,12 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 		if v, ok := currentCheckpoint[chk.SequenceNumberKey].(*types.AttributeValueMemberS); ok {
 			checkpoint = v.Value
 		}
-		if expressionAttributeValues == nil {
-			expressionAttributeValues = make(map[string]types.AttributeValue)
-		}
 		if checkpoint == "" {
 			conditionalExpression += " AND attribute_not_exists(" + chk.SequenceNumberKey + ")"
 		} else {
+			if expressionAttributeValues == nil {
+				expressionAttributeValues = make(map[string]types.AttributeValue)
+			}
 			conditionalExpression += " AND " + chk.SequenceNumberKey + " = :checkpoint"
 			expressionAttributeValues[":checkpoint"] = &types.AttributeValueMemberS{Value: checkpoint}
 		}
@@ -264,7 +264,11 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 	shard.AssignedTo = newAssignTo
 	shard.LeaseTimeout = newLeaseTimeout
 	shard.ClaimRequest = ""
-	shard.Checkpoint = checkpoint
+	if !renewing {
+		// Not on a renewal: the record processor may have checkpointed since
+		// the value written above was read, and that one is newer.
+		shard.Checkpoint = checkpoint
+	}
 	shard.Mux.Unlock()
 
 	return nil
@@ -657,6 +661,10 @@ func (checkpointer *DynamoCheckpoint) waitUntilTableActive() error {
 }
 
 func (checkpointer *DynamoCheckpoint) conditionalUpdate(conditionExpression string, expressionAttributeValues map[string]types.AttributeValue, item map[string]types.AttributeValue) error {
+	if len(expressionAttributeValues) == 0 {
+		// DynamoDB rejects an empty map ("ExpressionAttributeValues must not be empty").
+		expressionAttributeValues = nil
+	}
 	return checkpointer.putItem(&dynamodb.PutItemInput{
 		ConditionExpression:       aws.String(conditionExpression),
 		TableName:                 aws.String(checkpointer.TableName),

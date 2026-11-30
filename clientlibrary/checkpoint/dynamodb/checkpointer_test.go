@@ -966,3 +966,32 @@ func TestGetLeaseRenewalWritesTheOwnersCheckpoint(t *testing.T) {
 	assert.Equal(t, "c2", svc.item[chk.SequenceNumberKey].(*types.AttributeValueMemberS).Value)
 	assert.NotContains(t, svc.conditionalExpression, "Checkpoint")
 }
+
+// A renewal runs beside the record processor (polling renews in its own
+// goroutine): a checkpoint the processor makes while the renewal is in flight
+// must not be rolled back in memory, or every later renewal writes the older
+// one back.
+func TestGetLeaseRenewalKeepsANewerInMemoryCheckpoint(t *testing.T) {
+	svc := &mockDynamoDB{tableExist: true, item: map[string]types.AttributeValue{
+		chk.LeaseKeyKey:       &types.AttributeValueMemberS{Value: "0001"},
+		chk.LeaseOwnerKey:     &types.AttributeValueMemberS{Value: "worker-1"},
+		chk.LeaseTimeoutKey:   &types.AttributeValueMemberS{Value: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)},
+		chk.SequenceNumberKey: &types.AttributeValueMemberS{Value: "c1"},
+	}}
+	checkpoint := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-1")).WithDynamoDB(svc)
+	shard := &par.ShardStatus{ID: "0001", Checkpoint: "c2", Mux: &sync.RWMutex{}}
+	svc.onPutItem = func() { shard.SetCheckpoint("c3") } // the processor checkpoints meanwhile
+
+	require.NoError(t, checkpoint.GetLease(shard, "worker-1"))
+	assert.Equal(t, "c3", shard.GetCheckpoint())
+}
+
+// DynamoDB rejects an empty ExpressionAttributeValues; GetLease on a shard
+// with no item at all must not send one.
+func TestGetLeaseOfANewShardSendsValidExpressionValues(t *testing.T) {
+	svc := &mockDynamoDB{tableExist: true, item: map[string]types.AttributeValue{}}
+	checkpoint := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-1")).WithDynamoDB(svc)
+
+	require.NoError(t, checkpoint.GetLease(&par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-1"))
+	assert.Nil(t, svc.expressionAttributeValues)
+}

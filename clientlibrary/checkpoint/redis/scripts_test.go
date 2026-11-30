@@ -9,6 +9,8 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	chk "github.com/ODudek/go-kcl/clientlibrary/checkpoint"
 )
 
 // These tests run the Lua scripts against miniredis; the other tests in this
@@ -102,4 +104,55 @@ func TestCheckpointSequence_KeepsAPendingClaim(t *testing.T) {
 	row := stored(t, cp, "s1")
 	assert.Equal(t, "c2", row["Checkpoint"])
 	assert.Equal(t, "worker-2", row["ClaimRequest"], "the claim survives the checkpoint")
+}
+
+// CheckpointSequence only writes while this worker holds the lease, so a late
+// checkpoint (e.g. from Shutdown(ZOMBIE) after the lease has moved) can't
+// overwrite the new owner's checkpoint or put this worker back as the owner.
+func TestCheckpointSequence_RefusesALeaseHeldByAnotherWorker(t *testing.T) {
+	cp, _ := newMiniredisCheckpointer(t)
+	storeShard(t, cp, "s1", "AssignedTo", "worker-2", "Checkpoint", "c5")
+
+	shard := newShard("s1")
+	shard.SetLeaseOwner("worker-1")
+	shard.SetCheckpoint("c2")
+	err := cp.CheckpointSequence(shard)
+	require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
+
+	row := stored(t, cp, "s1")
+	assert.Equal(t, "worker-2", row["AssignedTo"])
+	assert.Equal(t, "c5", row["Checkpoint"])
+}
+
+func TestCheckpointSequence_RefusesAReleasedLease(t *testing.T) {
+	cp, _ := newMiniredisCheckpointer(t)
+	storeShard(t, cp, "s1", "Checkpoint", "c1")
+
+	shard := newShard("s1")
+	shard.SetCheckpoint("c2")
+	require.ErrorAs(t, cp.CheckpointSequence(shard), &chk.ErrLeaseNotAcquired{})
+	assert.Equal(t, "c1", stored(t, cp, "s1")["Checkpoint"])
+}
+
+// Only the checkpoint (and parent shard ID) is written: the lease owner and
+// timeout stay as the last renewal wrote them, and the shard is registered.
+func TestCheckpointSequence_WritesOnlyTheCheckpoint(t *testing.T) {
+	cp, _ := newMiniredisCheckpointer(t)
+	leaseTimeout := time.Now().Add(5 * time.Second).UTC().Format(time.RFC3339Nano)
+	storeShard(t, cp, "s1", "AssignedTo", "worker-1", "LeaseTimeout", leaseTimeout)
+
+	shard := newShard("s1")
+	shard.SetCheckpoint("c1")
+	shard.ParentShardId = "s0"
+	shard.SetLeaseTimeout(time.Now().Add(time.Hour)) // stale in-memory value
+	require.NoError(t, cp.CheckpointSequence(shard))
+
+	row := stored(t, cp, "s1")
+	assert.Equal(t, "c1", row["Checkpoint"])
+	assert.Equal(t, "s0", row["ParentShardId"])
+	assert.Equal(t, "worker-1", row["AssignedTo"])
+	assert.Equal(t, leaseTimeout, row["LeaseTimeout"])
+	isMember, err := cp.client.(*goredis.Client).SIsMember(context.Background(), cp.registryKey(), "s1").Result()
+	require.NoError(t, err)
+	assert.True(t, isMember)
 }

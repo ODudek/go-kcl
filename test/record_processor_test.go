@@ -93,5 +93,8 @@ func (dd *dumpRecordProcessor) Shutdown(input *kc.ShutdownInput) {
 		_ = input.Checkpointer.Checkpoint(nil)
 	}
 
-	assert.True(dd.t, dd.count > 0)
+	// A shard handed over to another worker (ZOMBIE) may not have had records yet.
+	if input.ShutdownReason != kc.ZOMBIE {
+		assert.True(dd.t, dd.count > 0)
+	}
 }

@@ -12,7 +12,6 @@ package redis
 // ARGV[5] = enableStealing     ("1" or "0")
 // ARGV[6] = isClaimExpired     ("1" or "0")
 // ARGV[7] = checkpoint         (sequence number, may be ""; see the HSET below)
-//
 // ARGV[8] = parentShardId      (may be "")
 const scriptGetLeaseSrc = `
 local data = redis.call('HGETALL', KEYS[1])
@@ -184,6 +183,30 @@ if assignedTo ~= ARGV[1] then
 end
 
 redis.call('HDEL', KEYS[1], 'AssignedTo')
+
+return 'OK'
+`
+
+// scriptCheckpoint writes a checkpoint only while the caller holds the lease.
+//
+// KEYS[1] = shard hash key
+// KEYS[2] = shard registry set key
+//
+// ARGV[1] = workerID      (must be the current AssignedTo)
+// ARGV[2] = shardID
+// ARGV[3] = checkpoint    (sequence number)
+// ARGV[4] = parentShardId (may be "")
+const scriptCheckpointSrc = `
+local assignedTo = redis.call('HGET', KEYS[1], 'AssignedTo')
+if assignedTo ~= ARGV[1] then
+  return 'CONDITIONAL_CHECK_FAILED:not the lease owner'
+end
+
+redis.call('HSET', KEYS[1], 'ShardID', ARGV[2], 'Checkpoint', ARGV[3])
+if ARGV[4] ~= '' then
+  redis.call('HSET', KEYS[1], 'ParentShardId', ARGV[4])
+end
+redis.call('SADD', KEYS[2], ARGV[2])
 
 return 'OK'
 `
