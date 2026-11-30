@@ -148,6 +148,7 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 
 	assignedVar, assignedToOk := currentCheckpoint[chk.LeaseOwnerKey]
 	leaseVar, leaseTimeoutOk := currentCheckpoint[chk.LeaseTimeoutKey]
+	renewing := assignedToOk && assignedVar.(*types.AttributeValueMemberS).Value == newAssignTo
 
 	var conditionalExpression string
 	var expressionAttributeValues map[string]types.AttributeValue
@@ -206,7 +207,29 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 		}
 	}
 
-	if checkpoint := shard.GetCheckpoint(); checkpoint != "" {
+	// The item is replaced, so it must carry the checkpoint. A renewal writes
+	// this worker's own, which is the latest. An acquisition keeps the one just
+	// read: the in-memory one was fetched earlier in acquireLeases and may
+	// predate the previous owner's last checkpoint (e.g. the one it made in
+	// Shutdown(ZOMBIE) before releasing a claimed shard). The write is then
+	// conditional on it, so a checkpoint made meanwhile isn't overwritten.
+	checkpoint := shard.GetCheckpoint()
+	if !renewing {
+		checkpoint = ""
+		if v, ok := currentCheckpoint[chk.SequenceNumberKey].(*types.AttributeValueMemberS); ok {
+			checkpoint = v.Value
+		}
+		if expressionAttributeValues == nil {
+			expressionAttributeValues = make(map[string]types.AttributeValue)
+		}
+		if checkpoint == "" {
+			conditionalExpression += " AND attribute_not_exists(" + chk.SequenceNumberKey + ")"
+		} else {
+			conditionalExpression += " AND " + chk.SequenceNumberKey + " = :checkpoint"
+			expressionAttributeValues[":checkpoint"] = &types.AttributeValueMemberS{Value: checkpoint}
+		}
+	}
+	if checkpoint != "" {
 		marshalledCheckpoint[chk.SequenceNumberKey] = &types.AttributeValueMemberS{
 			Value: checkpoint,
 		}
@@ -241,6 +264,7 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 	shard.AssignedTo = newAssignTo
 	shard.LeaseTimeout = newLeaseTimeout
 	shard.ClaimRequest = ""
+	shard.Checkpoint = checkpoint
 	shard.Mux.Unlock()
 
 	return nil

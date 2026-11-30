@@ -39,8 +39,16 @@ type (
 
 		// Shutdown is called when the record processor is no longer needed.
 		// When ShutdownInput.ShutdownReason is TERMINATE, you MUST checkpoint before returning.
-		// When it is ZOMBIE or REQUESTED, do NOT checkpoint as another processor may have
-		// already started processing records for this shard.
+		// When it is ZOMBIE, another worker has claimed the shard (lease stealing). This
+		// worker still holds the lease, so you MAY checkpoint what you have processed, which
+		// saves the new owner reading it again; do it promptly, since the lease isn't renewed
+		// any more. A checkpoint made after the lease has moved fails with ErrLeaseNotAcquired
+		// with DynamoDB; with Redis it is not rejected and can put this worker back as the
+		// lease owner, so don't checkpoint late. When it is REQUESTED, the worker is shutting
+		// down and you MAY checkpoint.
+		// On ZOMBIE and REQUESTED, pass the sequence number of the last record processed:
+		// Checkpoint(nil) marks the shard as fully processed (SHARD_END), so it would never
+		// be read again. nil is only for TERMINATE.
 		Shutdown(shutdownInput *ShutdownInput)
 	}
 

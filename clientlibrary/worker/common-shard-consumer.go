@@ -82,13 +82,40 @@ func (sc *commonShardConsumer) releaseLease(shard string) {
 	sc.mService.LeaseLost(sc.shard.ID)
 }
 
+// isShardClaimed reports whether a lease renewal failed because another worker
+// has a live claim on the shard: lease stealing is handing it over.
+func isShardClaimed(err error) bool {
+	return err != nil && err.Error() == chk.ErrShardClaimed
+}
+
+// handOverClaimedShard shuts the record processor down with ZOMBIE once
+// another worker has claimed the shard. This worker still holds the lease (the
+// claim only blocks its renewal), so the processor can checkpoint what it has
+// processed and the new owner doesn't read it again. The caller then returns
+// and releases the lease, and the claimer takes the shard on its next
+// acquireLeases pass.
+//
+// If the lease has already expired (the consumer noticed the claim late, e.g.
+// after a slow batch), the claimer may own the shard by now, so the processor
+// isn't shut down: a checkpoint then could overwrite the new owner's progress
+// (Redis doesn't reject it), and the release could remove its lease.
+func (sc *commonShardConsumer) handOverClaimedShard(recordCheckpointer kcl.IRecordProcessorCheckpointer) {
+	log := sc.kclConfig.Logger
+	if !time.Now().Before(sc.shard.GetLeaseTimeout()) {
+		log.Infof("Shard %s was claimed by another worker and its lease has expired, releasing it without Shutdown", sc.shard.ID)
+		return
+	}
+	log.Infof("Shard %s was claimed by another worker, handing it over", sc.shard.ID)
+	sc.recordProcessor.Shutdown(&kcl.ShutdownInput{ShutdownReason: kcl.ZOMBIE, Checkpointer: recordCheckpointer})
+}
+
 // canRetryLeaseRenewal reports whether a failed lease renewal can be tried
 // again at retryAt instead of giving the shard up: the lease was not lost to
 // another worker, and is still held at retryAt. A short outage of the
 // checkpoint store then no longer stops the consumer, releases the lease and
 // makes the shard be reprocessed from its last checkpoint.
 func (sc *commonShardConsumer) canRetryLeaseRenewal(err error, retryAt time.Time) bool {
-	if errors.As(err, &chk.ErrLeaseNotAcquired{}) || err.Error() == chk.ErrShardClaimed {
+	if errors.As(err, &chk.ErrLeaseNotAcquired{}) || isShardClaimed(err) {
 		return false
 	}
 	return retryAt.Before(sc.shard.GetLeaseTimeout())

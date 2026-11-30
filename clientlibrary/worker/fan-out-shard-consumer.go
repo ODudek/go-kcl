@@ -83,7 +83,7 @@ func (sc *FanOutShardConsumer) getRecords() error {
 	recordCheckpointer := NewRecordProcessorCheckpoint(sc.shard, sc.checkpointer)
 
 	var continuationSequenceNumber *string
-	refreshLeaseTimer := time.After(time.Until(sc.shard.LeaseTimeout.Add(-time.Duration(sc.kclConfig.LeaseRefreshPeriodMillis) * time.Millisecond)))
+	refreshLeaseTimer := time.After(sc.nextLeaseRefresh())
 	for {
 		getRecordsStartTime := time.Now()
 		select {
@@ -92,24 +92,11 @@ func (sc *FanOutShardConsumer) getRecords() error {
 			sc.recordProcessor.Shutdown(shutdownInput)
 			return nil
 		case <-refreshLeaseTimer:
-			log.Debugf("Refreshing lease on shard: %s for worker: %s", sc.shard.ID, sc.consumerID)
-			err = sc.checkpointer.GetLease(sc.shard, sc.consumerID)
-			if err != nil {
-				if errors.As(err, &chk.ErrLeaseNotAcquired{}) {
-					log.Warnf("Failed in acquiring lease on shard: %s for worker: %s", sc.shard.ID, sc.consumerID)
-					return nil
-				}
-				if retryAt := time.Now().Add(time.Duration(sc.kclConfig.LeaseRefreshWaitTime) * time.Millisecond); sc.canRetryLeaseRenewal(err, retryAt) {
-					log.Warnf("Error in refreshing lease on shard: %s for worker: %s, retrying while the lease is held. Error: %+v", sc.shard.ID, sc.consumerID, err)
-					refreshLeaseTimer = time.After(time.Until(retryAt))
-					continue
-				}
-				log.Errorf("Error in refreshing lease on shard: %s for worker: %s. Error: %+v", sc.shard.ID, sc.consumerID, err)
+			next, done, err := sc.refreshLease(recordCheckpointer)
+			if done {
 				return err
 			}
-			refreshLeaseTimer = time.After(time.Until(sc.shard.LeaseTimeout.Add(-time.Duration(sc.kclConfig.LeaseRefreshPeriodMillis) * time.Millisecond)))
-			// log metric for renewed lease for worker
-			sc.mService.LeaseRenewed(sc.shard.ID)
+			refreshLeaseTimer = time.After(next)
 		case event, ok := <-shardSub.GetStream().Events():
 			if !ok {
 				// need to resubscribe to shard
@@ -144,6 +131,46 @@ func (sc *FanOutShardConsumer) getRecords() error {
 			}
 		}
 	}
+}
+
+// nextLeaseRefresh returns how long to wait before renewing the lease: until
+// LeaseRefreshPeriodMillis before it expires. With lease stealing it waits at
+// most LeaseRefreshWaitTime, like the polling consumer, since a renewal is how
+// the owner notices that another worker has claimed the shard.
+func (sc *FanOutShardConsumer) nextLeaseRefresh() time.Duration {
+	wait := time.Until(sc.shard.GetLeaseTimeout().Add(-time.Duration(sc.kclConfig.LeaseRefreshPeriodMillis) * time.Millisecond))
+	if sc.kclConfig.EnableLeaseStealing {
+		wait = min(wait, time.Duration(sc.kclConfig.LeaseRefreshWaitTime)*time.Millisecond)
+	}
+	return wait
+}
+
+// refreshLease renews the lease. It returns how long to wait before the next
+// renewal, or done when getRecords must stop, with the error to return.
+func (sc *FanOutShardConsumer) refreshLease(recordCheckpointer kcl.IRecordProcessorCheckpointer) (next time.Duration, done bool, err error) {
+	log := sc.kclConfig.Logger
+	log.Debugf("Refreshing lease on shard: %s for worker: %s", sc.shard.ID, sc.consumerID)
+	err = sc.checkpointer.GetLease(sc.shard, sc.consumerID)
+	if err == nil {
+		// log metric for renewed lease for worker
+		sc.mService.LeaseRenewed(sc.shard.ID)
+		return sc.nextLeaseRefresh(), false, nil
+	}
+	if isShardClaimed(err) {
+		sc.handOverClaimedShard(recordCheckpointer)
+		return 0, true, nil
+	}
+	if errors.As(err, &chk.ErrLeaseNotAcquired{}) {
+		log.Warnf("Failed in acquiring lease on shard: %s for worker: %s", sc.shard.ID, sc.consumerID)
+		return 0, true, nil
+	}
+	retryIn := time.Duration(sc.kclConfig.LeaseRefreshWaitTime) * time.Millisecond
+	if sc.canRetryLeaseRenewal(err, time.Now().Add(retryIn)) {
+		log.Warnf("Error in refreshing lease on shard: %s for worker: %s, retrying while the lease is held. Error: %+v", sc.shard.ID, sc.consumerID, err)
+		return retryIn, false, nil
+	}
+	log.Errorf("Error in refreshing lease on shard: %s for worker: %s. Error: %+v", sc.shard.ID, sc.consumerID, err)
+	return 0, true, err
 }
 
 func (sc *FanOutShardConsumer) subscribeToShard() (*kinesis.SubscribeToShardOutput, error) {

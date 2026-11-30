@@ -11,7 +11,8 @@ package redis
 // ARGV[4] = nowUTC             (RFC3339Nano timestamp for comparison)
 // ARGV[5] = enableStealing     ("1" or "0")
 // ARGV[6] = isClaimExpired     ("1" or "0")
-// ARGV[7] = checkpoint         (sequence number, may be "")
+// ARGV[7] = checkpoint         (sequence number, may be ""; see the HSET below)
+//
 // ARGV[8] = parentShardId      (may be "")
 const scriptGetLeaseSrc = `
 local data = redis.call('HGETALL', KEYS[1])
@@ -70,7 +71,12 @@ redis.call('HSET', KEYS[1],
   'AssignedTo', newAssignTo,
   'LeaseTimeout', newLeaseTimeout)
 
-if checkpoint ~= '' then
+-- A renewal writes this worker's own checkpoint, which is the latest. An
+-- acquisition keeps the stored one: the caller's was read earlier and may
+-- predate the previous owner's last checkpoint.
+local renewing = assignedTo == newAssignTo
+local storedCheckpoint = current['Checkpoint']
+if checkpoint ~= '' and (renewing or not storedCheckpoint or storedCheckpoint == '') then
   redis.call('HSET', KEYS[1], 'Checkpoint', checkpoint)
 end
 

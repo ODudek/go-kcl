@@ -918,3 +918,51 @@ func TestSyncLeasesRefreshesClaimRequest(t *testing.T) {
 	assert.Equal(t, "owner", shards["claimed"].GetLeaseOwner())
 	assert.Equal(t, "seq-1", shards["claimed"].GetCheckpoint())
 }
+
+// #26: acquireLeases reads a shard's checkpoint before it calls GetLease. If
+// the previous owner checkpoints (in Shutdown(ZOMBIE)) and releases in
+// between, GetLease must write the stored checkpoint, not the older one in
+// memory, and only if it is still the stored one.
+func TestGetLeaseAcquisitionKeepsTheStoredCheckpoint(t *testing.T) {
+	svc := &mockDynamoDB{tableExist: true, item: map[string]types.AttributeValue{
+		chk.LeaseKeyKey:       &types.AttributeValueMemberS{Value: "0001"},
+		chk.LeaseTimeoutKey:   &types.AttributeValueMemberS{Value: time.Now().UTC().Format(time.RFC3339Nano)},
+		chk.SequenceNumberKey: &types.AttributeValueMemberS{Value: "c2"},
+	}}
+	checkpoint := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-2")).WithDynamoDB(svc)
+
+	shard := &par.ShardStatus{ID: "0001", Checkpoint: "c1", Mux: &sync.RWMutex{}}
+	require.NoError(t, checkpoint.GetLease(shard, "worker-2"))
+
+	assert.Equal(t, "c2", svc.item[chk.SequenceNumberKey].(*types.AttributeValueMemberS).Value, "the stored checkpoint is kept")
+	assert.Equal(t, "c2", shard.GetCheckpoint(), "and is the one the new consumer starts from")
+	assert.Contains(t, svc.conditionalExpression, "Checkpoint = :checkpoint", "the write fails if a checkpoint is made meanwhile")
+}
+
+func TestGetLeaseAcquisitionOfAShardWithoutACheckpoint(t *testing.T) {
+	svc := &mockDynamoDB{tableExist: true, item: map[string]types.AttributeValue{}}
+	checkpoint := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-1")).WithDynamoDB(svc)
+
+	shard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
+	require.NoError(t, checkpoint.GetLease(shard, "worker-1"))
+
+	assert.NotContains(t, svc.item, chk.SequenceNumberKey)
+	assert.Contains(t, svc.conditionalExpression, "attribute_not_exists(Checkpoint)")
+}
+
+// A renewal writes the owner's own checkpoint, which is the latest.
+func TestGetLeaseRenewalWritesTheOwnersCheckpoint(t *testing.T) {
+	svc := &mockDynamoDB{tableExist: true, item: map[string]types.AttributeValue{
+		chk.LeaseKeyKey:       &types.AttributeValueMemberS{Value: "0001"},
+		chk.LeaseOwnerKey:     &types.AttributeValueMemberS{Value: "worker-1"},
+		chk.LeaseTimeoutKey:   &types.AttributeValueMemberS{Value: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)},
+		chk.SequenceNumberKey: &types.AttributeValueMemberS{Value: "c1"},
+	}}
+	checkpoint := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-1")).WithDynamoDB(svc)
+
+	shard := &par.ShardStatus{ID: "0001", Checkpoint: "c2", Mux: &sync.RWMutex{}}
+	require.NoError(t, checkpoint.GetLease(shard, "worker-1"))
+
+	assert.Equal(t, "c2", svc.item[chk.SequenceNumberKey].(*types.AttributeValueMemberS).Value)
+	assert.NotContains(t, svc.conditionalExpression, "Checkpoint")
+}

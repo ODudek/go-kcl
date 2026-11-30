@@ -235,6 +235,10 @@ func (sc *PollingShardConsumer) getRecords() error {
 			sc.recordProcessor.Shutdown(shutdownInput)
 			return nil
 		case leaseRenewalErr := <-leaseRenewalErrChan:
+			if isShardClaimed(leaseRenewalErr) {
+				sc.handOverClaimedShard(recordCheckpointer)
+				return nil
+			}
 			return leaseRenewalErr
 		default:
 		}
@@ -319,6 +323,11 @@ func (sc *PollingShardConsumer) renewLease(ctx context.Context) error {
 			log.Debugf("Refreshing lease on shard: %s for worker: %s", sc.shard.ID, sc.consumerID)
 			err := sc.checkpointer.GetLease(sc.shard, sc.consumerID)
 			if err != nil {
+				if isShardClaimed(err) {
+					// Expected with lease stealing: getRecords hands the shard over.
+					log.Debugf("Shard %s was claimed by another worker, not renewing its lease", sc.shard.ID)
+					return err
+				}
 				if sc.canRetryLeaseRenewal(err, time.Now().Add(renewDuration)) {
 					log.Warnf("Error in refreshing lease on shard: %s for worker: %s, retrying while the lease is held. Error: %+v",
 						sc.shard.ID, sc.consumerID, err)

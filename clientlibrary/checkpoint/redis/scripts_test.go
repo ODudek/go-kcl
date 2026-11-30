@@ -1,0 +1,105 @@
+package redis
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	goredis "github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// These tests run the Lua scripts against miniredis; the other tests in this
+// package mock the scripter, so the scripts themselves never run there.
+func newMiniredisCheckpointer(t *testing.T) (*RedisCheckpoint, *miniredis.Miniredis) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	cfg := newTestConfig().WithLeaseStealing(true)
+	cp := NewRedisCheckpoint(cfg, RedisConfig{Address: mr.Addr()}).WithRedisClient(client, client)
+	return cp, mr
+}
+
+func storeShard(t *testing.T, cp *RedisCheckpoint, id string, fields ...string) {
+	t.Helper()
+	values := []interface{}{"ShardID", id}
+	for _, f := range fields {
+		values = append(values, f)
+	}
+	require.NoError(t, cp.client.HSet(context.Background(), cp.shardKey(id), values...).Err())
+}
+
+func stored(t *testing.T, cp *RedisCheckpoint, id string) map[string]string {
+	t.Helper()
+	data, err := cp.client.HGetAll(context.Background(), cp.shardKey(id)).Result()
+	require.NoError(t, err)
+	return data
+}
+
+// #26: the claimer's view of a shard is read early in acquireLeases. If the
+// previous owner checkpoints (in Shutdown(ZOMBIE)) and releases before the
+// claimer's GetLease, that GetLease must not write the older checkpoint back.
+func TestGetLeaseScript_AcquisitionKeepsTheStoredCheckpoint(t *testing.T) {
+	cp, _ := newMiniredisCheckpointer(t)
+	leaseTimeout := time.Now().Add(5 * time.Second).UTC()
+	// Released by worker-1 after its last checkpoint c2; claimed by worker-2.
+	storeShard(t, cp, "s1", "Checkpoint", "c2", "ClaimRequest", "worker-2", "LeaseTimeout", leaseTimeout.Format(time.RFC3339Nano))
+
+	shard := newShard("s1")
+	shard.SetCheckpoint("c1") // read before worker-1's last checkpoint
+	shard.SetClaimRequest("worker-2")
+	shard.SetLeaseTimeout(leaseTimeout)
+
+	require.NoError(t, cp.GetLease(shard, "worker-2"))
+	row := stored(t, cp, "s1")
+	assert.Equal(t, "worker-2", row["AssignedTo"])
+	assert.Equal(t, "c2", row["Checkpoint"], "the previous owner's last checkpoint is kept")
+	assert.Empty(t, row["ClaimRequest"], "the claim is completed")
+}
+
+func TestGetLeaseScript_AcquisitionWritesTheCheckpointWhenNoneIsStored(t *testing.T) {
+	cp, _ := newMiniredisCheckpointer(t)
+	storeShard(t, cp, "s1")
+
+	shard := newShard("s1")
+	shard.SetCheckpoint("c1")
+	require.NoError(t, cp.GetLease(shard, "worker-1"))
+	assert.Equal(t, "c1", stored(t, cp, "s1")["Checkpoint"])
+}
+
+// A renewal writes the owner's own checkpoint, which is the latest.
+func TestGetLeaseScript_RenewalWritesTheOwnersCheckpoint(t *testing.T) {
+	cp, _ := newMiniredisCheckpointer(t)
+	storeShard(t, cp, "s1", "AssignedTo", "worker-1", "Checkpoint", "c1",
+		"LeaseTimeout", time.Now().Add(5*time.Second).UTC().Format(time.RFC3339Nano))
+
+	shard := newShard("s1")
+	shard.SetCheckpoint("c2")
+	require.NoError(t, cp.GetLease(shard, "worker-1"))
+	assert.Equal(t, "c2", stored(t, cp, "s1")["Checkpoint"])
+}
+
+// #26: a checkpoint the owner makes in Shutdown(ZOMBIE) is stored and keeps the
+// pending claim, and a renewal is refused while the claim is pending.
+func TestCheckpointSequence_KeepsAPendingClaim(t *testing.T) {
+	cp, _ := newMiniredisCheckpointer(t)
+	leaseTimeout := time.Now().Add(5 * time.Second).UTC()
+	storeShard(t, cp, "s1", "AssignedTo", "worker-1", "Checkpoint", "c1", "ClaimRequest", "worker-2",
+		"LeaseTimeout", leaseTimeout.Format(time.RFC3339Nano))
+
+	shard := newShard("s1")
+	shard.SetLeaseOwner("worker-1")
+	shard.SetLeaseTimeout(leaseTimeout)
+	shard.SetClaimRequest("worker-2")
+	assert.EqualError(t, cp.GetLease(shard, "worker-1"), "shard is already claimed by another node")
+
+	shard.SetCheckpoint("c2")
+	require.NoError(t, cp.CheckpointSequence(shard))
+	row := stored(t, cp, "s1")
+	assert.Equal(t, "c2", row["Checkpoint"])
+	assert.Equal(t, "worker-2", row["ClaimRequest"], "the claim survives the checkpoint")
+}
