@@ -49,9 +49,116 @@ type mockDynamoDB struct {
 	conditionalExpression     string
 	expressionAttributeValues map[string]types.AttributeValue
 	updateInput               *dynamodb.UpdateItemInput
-	// onPutItem, if set, runs before a PutItem is applied, e.g. to simulate a
-	// concurrent change.
-	onPutItem func()
+	// onWrite, if set, runs before a PutItem or UpdateItem is applied (and its
+	// condition evaluated), to simulate a change made after the item was read.
+	onWrite func()
+	// evaluateConditions makes PutItem and UpdateItem evaluate their condition
+	// against the stored item and fail like DynamoDB when it doesn't hold.
+	// Only the forms the checkpointer uses are supported: "A = :v", "A <> :v",
+	// "attribute_not_exists(A)", AND, OR and parentheses.
+	evaluateConditions bool
+}
+
+func (m *mockDynamoDB) checkCondition(expr *string, values map[string]types.AttributeValue) error {
+	if !m.evaluateConditions || expr == nil {
+		return nil
+	}
+	ok, err := evalCondition(*expr, m.item, values)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return &types.ConditionalCheckFailedException{Message: aws.String("The conditional request failed")}
+	}
+	return nil
+}
+
+var conditionTokenRE = regexp.MustCompile(`\(|\)|<>|=|[A-Za-z_:][A-Za-z0-9_]*`)
+
+func evalCondition(expr string, item, values map[string]types.AttributeValue) (bool, error) {
+	p := &conditionParser{tokens: conditionTokenRE.FindAllString(expr, -1), item: item, values: values}
+	ok, err := p.or()
+	if err == nil && p.pos != len(p.tokens) {
+		err = fmt.Errorf("unexpected %q in condition %q", p.tokens[p.pos], expr)
+	}
+	return ok, err
+}
+
+type conditionParser struct {
+	tokens       []string
+	pos          int
+	item, values map[string]types.AttributeValue
+}
+
+func (p *conditionParser) next() string {
+	if p.pos >= len(p.tokens) {
+		return ""
+	}
+	t := p.tokens[p.pos]
+	p.pos++
+	return t
+}
+
+func (p *conditionParser) peek() string {
+	if p.pos >= len(p.tokens) {
+		return ""
+	}
+	return p.tokens[p.pos]
+}
+
+func (p *conditionParser) or() (bool, error) {
+	ok, err := p.and()
+	for err == nil && strings.EqualFold(p.peek(), "OR") {
+		p.next()
+		var rhs bool
+		rhs, err = p.and()
+		ok = ok || rhs
+	}
+	return ok, err
+}
+
+func (p *conditionParser) and() (bool, error) {
+	ok, err := p.term()
+	for err == nil && strings.EqualFold(p.peek(), "AND") {
+		p.next()
+		var rhs bool
+		rhs, err = p.term()
+		ok = ok && rhs
+	}
+	return ok, err
+}
+
+func (p *conditionParser) term() (bool, error) {
+	switch t := p.next(); {
+	case t == "(":
+		ok, err := p.or()
+		if err == nil && p.next() != ")" {
+			err = fmt.Errorf("missing )")
+		}
+		return ok, err
+	case t == "attribute_not_exists":
+		if p.next() != "(" {
+			return false, fmt.Errorf("expected ( after attribute_not_exists")
+		}
+		name := p.next()
+		if p.next() != ")" {
+			return false, fmt.Errorf("expected ) after %s", name)
+		}
+		_, exists := p.item[name]
+		return !exists, nil
+	default:
+		op, placeholder := p.next(), p.next()
+		want, ok := p.values[placeholder].(*types.AttributeValueMemberS)
+		if !ok || (op != "=" && op != "<>") {
+			return false, fmt.Errorf("unsupported condition %s %s %s", t, op, placeholder)
+		}
+		got, exists := p.item[t].(*types.AttributeValueMemberS)
+		equal := exists && got.Value == want.Value
+		if op == "=" {
+			return equal, nil
+		}
+		return exists && !equal, nil
+	}
 }
 
 var placeholderRE = regexp.MustCompile(`:[A-Za-z0-9_]+`)
@@ -109,8 +216,15 @@ func (m *mockDynamoDB) PutItem(ctx context.Context, params *dynamodb.PutItemInpu
 	if err := validateExpressionValues(params.ExpressionAttributeValues, params.ConditionExpression); err != nil {
 		return nil, err
 	}
-	if m.onPutItem != nil {
-		m.onPutItem()
+	if m.onWrite != nil {
+		m.onWrite()
+	}
+	if err := m.checkCondition(params.ConditionExpression, params.ExpressionAttributeValues); err != nil {
+		return nil, err
+	}
+	if m.evaluateConditions {
+		// DynamoDB replaces the whole item.
+		m.item = map[string]types.AttributeValue{}
 	}
 	item := params.Item
 
@@ -157,10 +271,17 @@ func (m *mockDynamoDB) UpdateItem(ctx context.Context, params *dynamodb.UpdateIt
 	if err := validateExpressionValues(params.ExpressionAttributeValues, params.UpdateExpression, params.ConditionExpression); err != nil {
 		return nil, err
 	}
+	if m.onWrite != nil {
+		m.onWrite()
+	}
+	if err := m.checkCondition(params.ConditionExpression, params.ExpressionAttributeValues); err != nil {
+		return nil, err
+	}
 	m.updateInput = params
 
 	// Apply "REMOVE a, b SET c = :x, d = :y" (clauses in any order, keywords in
-	// any case) to the stored item. Conditions are not evaluated here.
+	// any case) to the stored item. Conditions are only evaluated with
+	// evaluateConditions.
 	tokens := strings.Fields(strings.ReplaceAll(aws.ToString(params.UpdateExpression), ",", " , "))
 	mode := ""
 	for i := 0; i < len(tokens); i++ {

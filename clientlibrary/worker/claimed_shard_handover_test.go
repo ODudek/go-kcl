@@ -273,6 +273,10 @@ func TestFanOutConsumer_RefreshLease(t *testing.T) {
 // processor is still shut down, so it can release its resources, but the
 // checkpoint it makes is refused because the lease has moved, so it can't
 // overwrite the new owner's progress.
+//
+// The refusal itself comes from the fake here; the checkpointers' refusal is
+// tested in TestCheckpointSequenceRefusesALeaseHeldByAnotherWorker (DynamoDB)
+// and TestCheckpointSequence_RefusesALeaseHeldByAnotherWorker (Redis).
 func TestHandOverClaimedShard_LateCheckpointIsRefused(t *testing.T) {
 	cp := &handOverCheckpointer{claimed: true, released: true} // the lease has moved on
 	rp := &shutdownProcessor{last: aws.String("seq-9")}

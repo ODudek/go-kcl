@@ -11,7 +11,7 @@ package redis
 // ARGV[4] = nowUTC             (RFC3339Nano timestamp for comparison)
 // ARGV[5] = enableStealing     ("1" or "0")
 // ARGV[6] = isClaimExpired     ("1" or "0")
-// ARGV[7] = checkpoint         (sequence number, may be ""; see the HSET below)
+// ARGV[7] = checkpoint         (sequence number, may be ""; written only if none is stored)
 // ARGV[8] = parentShardId      (may be "")
 const scriptGetLeaseSrc = `
 local data = redis.call('HGETALL', KEYS[1])
@@ -65,28 +65,19 @@ if assignedTo and assignedTo ~= '' and leaseTimeout and leaseTimeout ~= '' then
   end
 end
 
--- If stealing with an active matching claim, use conditional write
-if enableStealing and current['ClaimRequest'] and current['ClaimRequest'] ~= '' then
-  if current['ClaimRequest'] == newAssignTo and not isClaimExpired then
-    -- Verify current fields match for conditional update
-    if assignedTo and assignedTo ~= '' then
-      -- Conditional: current values must match
-    end
-  end
-end
-
 -- Write the lease
 redis.call('HSET', KEYS[1],
   'ShardID', shardID,
   'AssignedTo', newAssignTo,
   'LeaseTimeout', newLeaseTimeout)
 
--- A renewal writes this worker's own checkpoint, which is the latest. An
--- acquisition keeps the stored one: the caller's was read earlier and may
--- predate the previous owner's last checkpoint.
-local renewing = assignedTo == newAssignTo
+-- The checkpoint is written only when none is stored. A renewal leaves it to
+-- the record processor, which may have checkpointed after the caller read its
+-- in-memory one (polling renews in its own goroutine). An acquisition keeps
+-- the stored one: the caller's was read earlier and may predate the previous
+-- owner's last checkpoint.
 local storedCheckpoint = current['Checkpoint']
-if checkpoint ~= '' and (renewing or not storedCheckpoint or storedCheckpoint == '') then
+if checkpoint ~= '' and (not storedCheckpoint or storedCheckpoint == '') then
   redis.call('HSET', KEYS[1], 'Checkpoint', checkpoint)
 end
 

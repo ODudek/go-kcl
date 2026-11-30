@@ -222,7 +222,7 @@ func (c *RedisCheckpoint) GetLease(shard *par.ShardStatus, newAssignTo string) e
 }
 
 // CheckpointSequence writes the shard's checkpoint (and parent shard ID, if
-// any), only while this worker holds the lease, like the DynamoDB checkpointer:
+// any), only while this worker is the lease owner, like the DynamoDB checkpointer:
 // a worker that has lost the shard gets ErrLeaseNotAcquired, so it can't write
 // its checkpoint over the new owner's or put itself back as the owner. The
 // lease owner, lease timeout and a pending claim are left as they are.

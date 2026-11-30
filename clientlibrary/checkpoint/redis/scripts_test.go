@@ -73,16 +73,17 @@ func TestGetLeaseScript_AcquisitionWritesTheCheckpointWhenNoneIsStored(t *testin
 	assert.Equal(t, "c1", stored(t, cp, "s1")["Checkpoint"])
 }
 
-// A renewal writes the owner's own checkpoint, which is the latest.
-func TestGetLeaseScript_RenewalWritesTheOwnersCheckpoint(t *testing.T) {
+// A renewal leaves the stored checkpoint alone: the record processor writes
+// it, possibly after the caller read its in-memory one.
+func TestGetLeaseScript_RenewalLeavesTheCheckpointAlone(t *testing.T) {
 	cp, _ := newMiniredisCheckpointer(t)
 	storeShard(t, cp, "s1", "AssignedTo", "worker-1", "Checkpoint", "c1",
 		"LeaseTimeout", time.Now().Add(5*time.Second).UTC().Format(time.RFC3339Nano))
 
 	shard := newShard("s1")
-	shard.SetCheckpoint("c2")
+	shard.SetCheckpoint("c0") // read before the processor's last checkpoint
 	require.NoError(t, cp.GetLease(shard, "worker-1"))
-	assert.Equal(t, "c2", stored(t, cp, "s1")["Checkpoint"])
+	assert.Equal(t, "c1", stored(t, cp, "s1")["Checkpoint"])
 }
 
 // #26: a checkpoint the owner makes in Shutdown(ZOMBIE) is stored and keeps the

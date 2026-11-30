@@ -950,48 +950,141 @@ func TestGetLeaseAcquisitionOfAShardWithoutACheckpoint(t *testing.T) {
 	assert.Contains(t, svc.conditionalExpression, "attribute_not_exists(Checkpoint)")
 }
 
-// A renewal writes the owner's own checkpoint, which is the latest.
-func TestGetLeaseRenewalWritesTheOwnersCheckpoint(t *testing.T) {
-	svc := &mockDynamoDB{tableExist: true, item: map[string]types.AttributeValue{
-		chk.LeaseKeyKey:       &types.AttributeValueMemberS{Value: "0001"},
-		chk.LeaseOwnerKey:     &types.AttributeValueMemberS{Value: "worker-1"},
-		chk.LeaseTimeoutKey:   &types.AttributeValueMemberS{Value: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)},
-		chk.SequenceNumberKey: &types.AttributeValueMemberS{Value: "c1"},
-	}}
-	checkpoint := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-1")).WithDynamoDB(svc)
+func newConditionalCheckpointer(worker string, item map[string]types.AttributeValue) (*DynamoCheckpoint, *mockDynamoDB) {
+	svc := &mockDynamoDB{tableExist: true, evaluateConditions: true, item: item}
+	kclConfig := cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", worker).WithLeaseStealing(true)
+	return NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc), svc
+}
 
-	shard := &par.ShardStatus{ID: "0001", Checkpoint: "c2", Mux: &sync.RWMutex{}}
-	require.NoError(t, checkpoint.GetLease(shard, "worker-1"))
+func s(v string) *types.AttributeValueMemberS { return &types.AttributeValueMemberS{Value: v} }
 
-	assert.Equal(t, "c2", svc.item[chk.SequenceNumberKey].(*types.AttributeValueMemberS).Value)
-	assert.NotContains(t, svc.conditionalExpression, "Checkpoint")
+func storedValue(svc *mockDynamoDB, key string) (string, bool) {
+	v, ok := svc.item[key].(*types.AttributeValueMemberS)
+	if !ok {
+		return "", false
+	}
+	return v.Value, true
 }
 
 // A renewal runs beside the record processor (polling renews in its own
-// goroutine): a checkpoint the processor makes while the renewal is in flight
-// must not be rolled back in memory, or every later renewal writes the older
-// one back.
-func TestGetLeaseRenewalKeepsANewerInMemoryCheckpoint(t *testing.T) {
-	svc := &mockDynamoDB{tableExist: true, item: map[string]types.AttributeValue{
-		chk.LeaseKeyKey:       &types.AttributeValueMemberS{Value: "0001"},
-		chk.LeaseOwnerKey:     &types.AttributeValueMemberS{Value: "worker-1"},
-		chk.LeaseTimeoutKey:   &types.AttributeValueMemberS{Value: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)},
-		chk.SequenceNumberKey: &types.AttributeValueMemberS{Value: "c1"},
-	}}
-	checkpoint := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-1")).WithDynamoDB(svc)
-	shard := &par.ShardStatus{ID: "0001", Checkpoint: "c2", Mux: &sync.RWMutex{}}
-	svc.onPutItem = func() { shard.SetCheckpoint("c3") } // the processor checkpoints meanwhile
+// goroutine), and the processor is the one that writes checkpoints. The
+// renewal only extends the lease: it neither writes back the in-memory
+// checkpoint it read before (which could roll a newer one back) nor changes it.
+func TestGetLeaseRenewalLeavesTheCheckpointAlone(t *testing.T) {
+	leaseTimeout := time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
+	checkpoint, svc := newConditionalCheckpointer("worker-1", map[string]types.AttributeValue{
+		chk.LeaseKeyKey: s("0001"), chk.LeaseOwnerKey: s("worker-1"), chk.LeaseTimeoutKey: s(leaseTimeout), chk.SequenceNumberKey: s("c2"),
+	})
+	shard := &par.ShardStatus{ID: "0001", Checkpoint: "c1", Mux: &sync.RWMutex{}}
+	svc.onWrite = func() {
+		// The processor checkpoints while the renewal is in flight.
+		svc.item[chk.SequenceNumberKey] = s("c3")
+		shard.SetCheckpoint("c3")
+	}
 
 	require.NoError(t, checkpoint.GetLease(shard, "worker-1"))
+	stored, _ := storedValue(svc, chk.SequenceNumberKey)
+	assert.Equal(t, "c3", stored)
 	assert.Equal(t, "c3", shard.GetCheckpoint())
+	newTimeout, _ := storedValue(svc, chk.LeaseTimeoutKey)
+	assert.NotEqual(t, leaseTimeout, newTimeout, "the lease is extended")
+	assert.Equal(t, "worker-1", shard.GetLeaseOwner())
 }
 
-// DynamoDB rejects an empty ExpressionAttributeValues; GetLease on a shard
-// with no item at all must not send one.
-func TestGetLeaseOfANewShardSendsValidExpressionValues(t *testing.T) {
-	svc := &mockDynamoDB{tableExist: true, item: map[string]types.AttributeValue{}}
-	checkpoint := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-1")).WithDynamoDB(svc)
+// A claim placed while the renewal is in flight is kept, so the next renewal
+// sees it and the shard is handed over. Before, the renewal rewrote the whole
+// item and the claim was lost.
+func TestGetLeaseRenewalKeepsAClaimPlacedMeanwhile(t *testing.T) {
+	checkpoint, svc := newConditionalCheckpointer("worker-1", map[string]types.AttributeValue{
+		chk.LeaseKeyKey: s("0001"), chk.LeaseOwnerKey: s("worker-1"),
+		chk.LeaseTimeoutKey: s(time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)),
+	})
+	svc.onWrite = func() { svc.item[chk.ClaimRequestKey] = s("worker-2") }
 
 	require.NoError(t, checkpoint.GetLease(&par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-1"))
-	assert.Nil(t, svc.expressionAttributeValues)
+	claim, _ := storedValue(svc, chk.ClaimRequestKey)
+	assert.Equal(t, "worker-2", claim)
+}
+
+// A renewal removes a claim it read that has expired.
+func TestGetLeaseRenewalRemovesAnExpiredClaim(t *testing.T) {
+	leaseTimeout := time.Now().Add(-time.Hour).UTC()
+	checkpoint, svc := newConditionalCheckpointer("worker-1", map[string]types.AttributeValue{
+		chk.LeaseKeyKey: s("0001"), chk.LeaseOwnerKey: s("worker-1"),
+		chk.LeaseTimeoutKey: s(leaseTimeout.Format(time.RFC3339Nano)), chk.ClaimRequestKey: s("worker-2"),
+	})
+	shard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
+	shard.SetLeaseTimeout(leaseTimeout)
+
+	require.NoError(t, checkpoint.GetLease(shard, "worker-1"))
+	_, hasClaim := storedValue(svc, chk.ClaimRequestKey)
+	assert.False(t, hasClaim)
+}
+
+// A renewal fails if the lease changed since it was read.
+func TestGetLeaseRenewalFailsWhenTheLeaseChangedMeanwhile(t *testing.T) {
+	checkpoint, svc := newConditionalCheckpointer("worker-1", map[string]types.AttributeValue{
+		chk.LeaseKeyKey: s("0001"), chk.LeaseOwnerKey: s("worker-1"),
+		chk.LeaseTimeoutKey: s(time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)),
+	})
+	svc.onWrite = func() { svc.item[chk.LeaseOwnerKey] = s("worker-2") }
+
+	err := checkpoint.GetLease(&par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-1")
+	require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
+}
+
+// An acquisition fails if a checkpoint is made after the item was read, so the
+// one it writes is never older than the stored one.
+func TestGetLeaseAcquisitionFailsWhenACheckpointIsMadeMeanwhile(t *testing.T) {
+	checkpoint, svc := newConditionalCheckpointer("worker-2", map[string]types.AttributeValue{
+		chk.LeaseKeyKey: s("0001"), chk.SequenceNumberKey: s("c1"),
+		chk.LeaseTimeoutKey: s(time.Now().UTC().Format(time.RFC3339Nano)),
+	})
+	svc.onWrite = func() { svc.item[chk.SequenceNumberKey] = s("c2") }
+
+	err := checkpoint.GetLease(&par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-2")
+	require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
+	stored, _ := storedValue(svc, chk.SequenceNumberKey)
+	assert.Equal(t, "c2", stored)
+}
+
+// A brand-new shard (no item yet) can be leased.
+func TestGetLeaseOfANewShard(t *testing.T) {
+	checkpoint, svc := newConditionalCheckpointer("worker-1", map[string]types.AttributeValue{})
+
+	require.NoError(t, checkpoint.GetLease(&par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-1"))
+	owner, _ := storedValue(svc, chk.LeaseOwnerKey)
+	assert.Equal(t, "worker-1", owner)
+	_, hasCheckpoint := storedValue(svc, chk.SequenceNumberKey)
+	assert.False(t, hasCheckpoint)
+}
+
+// A shard claimed before its first checkpoint can be taken by the claimer once
+// the owner has released it. ClaimShard used to store an empty Checkpoint, and
+// the claimer's condition then required it not to exist, so nobody could lease
+// the shard until the claim expired.
+func TestClaimedShardWithoutACheckpointCanBeTakenOver(t *testing.T) {
+	for name, legacyEmpty := range map[string]bool{"claimed now": false, "claimed by an older version (stored empty checkpoint)": true} {
+		t.Run(name, func(t *testing.T) {
+			owner, svc := newConditionalCheckpointer("worker-1", map[string]types.AttributeValue{})
+			claimer := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-2").WithLeaseStealing(true)).WithDynamoDB(svc)
+
+			ownerShard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
+			require.NoError(t, owner.GetLease(ownerShard, "worker-1"))
+
+			claimerShard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
+			require.ErrorIs(t, claimer.FetchCheckpoint(claimerShard), chk.ErrSequenceIDNotFound)
+			require.NoError(t, claimer.ClaimShard(claimerShard, "worker-2"))
+			_, hasCheckpoint := storedValue(svc, chk.SequenceNumberKey)
+			assert.False(t, hasCheckpoint, "a claim doesn't store an empty checkpoint")
+			if legacyEmpty {
+				svc.item[chk.SequenceNumberKey] = s("")
+			}
+
+			require.NoError(t, owner.RemoveLeaseOwner("0001"))
+			require.NoError(t, claimer.GetLease(claimerShard, "worker-2"))
+			newOwner, _ := storedValue(svc, chk.LeaseOwnerKey)
+			assert.Equal(t, "worker-2", newOwner)
+		})
+	}
 }
