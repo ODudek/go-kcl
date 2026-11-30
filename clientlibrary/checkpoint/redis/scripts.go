@@ -11,7 +11,7 @@ package redis
 // ARGV[4] = nowUTC             (RFC3339Nano timestamp for comparison)
 // ARGV[5] = enableStealing     ("1" or "0")
 // ARGV[6] = isClaimExpired     ("1" or "0")
-// ARGV[7] = checkpoint         (sequence number, may be "")
+// ARGV[7] = checkpoint         (sequence number, may be ""; written only if none is stored)
 // ARGV[8] = parentShardId      (may be "")
 const scriptGetLeaseSrc = `
 local data = redis.call('HGETALL', KEYS[1])
@@ -36,6 +36,17 @@ if enableStealing and current['ClaimRequest'] and current['ClaimRequest'] ~= '' 
   end
 end
 
+-- Timestamps are RFC3339Nano in UTC, which drops trailing zeros from the
+-- fraction ("...:00Z", "...:00.1Z"), so they don't sort as strings: pad the
+-- fraction to 9 digits before comparing. Values stored in either form work.
+local function sortableTime(t)
+  local base, frac = string.match(t, '^(.-)%.(%d+)Z$')
+  if base then
+    return base .. '.' .. frac .. string.rep('0', 9 - #frac) .. 'Z'
+  end
+  return (string.gsub(t, 'Z$', '.000000000Z'))
+end
+
 -- Check if lease is held by someone else and not expired
 local assignedTo = current['AssignedTo']
 local leaseTimeout = current['LeaseTimeout']
@@ -43,23 +54,13 @@ local leaseTimeout = current['LeaseTimeout']
 if assignedTo and assignedTo ~= '' and leaseTimeout and leaseTimeout ~= '' then
   if assignedTo ~= newAssignTo then
     if enableStealing then
-      if nowUTC < leaseTimeout and not isClaimExpired then
+      if sortableTime(nowUTC) < sortableTime(leaseTimeout) and not isClaimExpired then
         return 'LEASE_NOT_ACQUIRED:current lease timeout not yet expired'
       end
     else
-      if nowUTC < leaseTimeout then
+      if sortableTime(nowUTC) < sortableTime(leaseTimeout) then
         return 'LEASE_NOT_ACQUIRED:current lease timeout not yet expired'
       end
-    end
-  end
-end
-
--- If stealing with an active matching claim, use conditional write
-if enableStealing and current['ClaimRequest'] and current['ClaimRequest'] ~= '' then
-  if current['ClaimRequest'] == newAssignTo and not isClaimExpired then
-    -- Verify current fields match for conditional update
-    if assignedTo and assignedTo ~= '' then
-      -- Conditional: current values must match
     end
   end
 end
@@ -70,7 +71,13 @@ redis.call('HSET', KEYS[1],
   'AssignedTo', newAssignTo,
   'LeaseTimeout', newLeaseTimeout)
 
-if checkpoint ~= '' then
+-- The checkpoint is written only when none is stored. A renewal leaves it to
+-- the record processor, which may have checkpointed after the caller read its
+-- in-memory one (polling renews in its own goroutine). An acquisition keeps
+-- the stored one: the caller's was read earlier and may predate the previous
+-- owner's last checkpoint.
+local storedCheckpoint = current['Checkpoint']
+if checkpoint ~= '' and (not storedCheckpoint or storedCheckpoint == '') then
   redis.call('HSET', KEYS[1], 'Checkpoint', checkpoint)
 end
 
@@ -178,6 +185,30 @@ if assignedTo ~= ARGV[1] then
 end
 
 redis.call('HDEL', KEYS[1], 'AssignedTo')
+
+return 'OK'
+`
+
+// scriptCheckpoint writes a checkpoint only while the caller holds the lease.
+//
+// KEYS[1] = shard hash key
+// KEYS[2] = shard registry set key
+//
+// ARGV[1] = workerID      (must be the current AssignedTo)
+// ARGV[2] = shardID
+// ARGV[3] = checkpoint    (sequence number)
+// ARGV[4] = parentShardId (may be "")
+const scriptCheckpointSrc = `
+local assignedTo = redis.call('HGET', KEYS[1], 'AssignedTo')
+if assignedTo ~= ARGV[1] then
+  return 'CONDITIONAL_CHECK_FAILED:not the lease owner'
+end
+
+redis.call('HSET', KEYS[1], 'ShardID', ARGV[2], 'Checkpoint', ARGV[3])
+if ARGV[4] ~= '' then
+  redis.call('HSET', KEYS[1], 'ParentShardId', ARGV[4])
+end
+redis.call('SADD', KEYS[2], ARGV[2])
 
 return 'OK'
 `

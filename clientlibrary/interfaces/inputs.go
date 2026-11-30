@@ -41,17 +41,18 @@ const (
 	// shards can begin.
 	TERMINATE
 
-	// ZOMBIE indicates processing is moving to a different record processor
-	// (failover or load balancing). Applications SHOULD NOT checkpoint as another
-	// processor may have already started processing data.
+	// ZOMBIE indicates processing is moving to a different record processor:
+	// another worker has claimed the shard (lease stealing). Shutdown is called
+	// while this worker still holds the lease, so the application MAY checkpoint
+	// what it has processed, promptly, before the lease is released.
 	ZOMBIE
 )
 
 type (
-	// ShutdownReason indicates why a record processor is being shut down.
-	// Used to distinguish between failover vs. termination (shard closed).
-	// In case of failover, applications should NOT checkpoint.
-	// In case of termination, applications SHOULD checkpoint their progress.
+	// ShutdownReason indicates why a record processor is being shut down:
+	// the worker is stopping (REQUESTED), the shard is closed (TERMINATE), or
+	// another worker has claimed it (ZOMBIE). On termination applications MUST
+	// checkpoint; otherwise they MAY. See IRecordProcessor.Shutdown.
 	ShutdownReason int
 
 	// InitializationInput provides information to the record processor when it

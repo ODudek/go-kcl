@@ -148,6 +148,7 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 
 	assignedVar, assignedToOk := currentCheckpoint[chk.LeaseOwnerKey]
 	leaseVar, leaseTimeoutOk := currentCheckpoint[chk.LeaseTimeoutKey]
+	renewing := assignedToOk && leaseTimeoutOk && assignedVar.(*types.AttributeValueMemberS).Value == newAssignTo
 
 	var conditionalExpression string
 	var expressionAttributeValues map[string]types.AttributeValue
@@ -171,6 +172,10 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 			if time.Now().UTC().Before(currentLeaseTimeout) && assignedTo != newAssignTo {
 				return chk.ErrLeaseNotAcquired{Cause: "current lease timeout not yet expired"}
 			}
+		}
+
+		if renewing {
+			return checkpointer.renewLease(shard, newAssignTo, leaseTimeout, claimRequest, newLeaseTimeout)
 		}
 
 		checkpointer.log.Debugf("Attempting to get a lock for shard: %s, leaseTimeout: %s, assignedTo: %s, newAssignedTo: %s", shard.ID, currentLeaseTimeout, assignedTo, newAssignTo)
@@ -206,7 +211,20 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 		}
 	}
 
-	if checkpoint := shard.GetCheckpoint(); checkpoint != "" {
+	// The item is replaced, so it must carry the checkpoint. It keeps the one
+	// just read: the in-memory one was fetched earlier in acquireLeases and may
+	// predate the previous owner's last checkpoint (e.g. the one it made in
+	// Shutdown(ZOMBIE) before releasing a claimed shard). The write is
+	// conditional on it, so a checkpoint made meanwhile isn't overwritten.
+	checkpoint := ""
+	if v, ok := currentCheckpoint[chk.SequenceNumberKey].(*types.AttributeValueMemberS); ok {
+		checkpoint = v.Value
+	}
+	if expressionAttributeValues == nil {
+		expressionAttributeValues = make(map[string]types.AttributeValue)
+	}
+	conditionalExpression += " AND " + checkpointIs(checkpoint, expressionAttributeValues)
+	if checkpoint != "" {
 		marshalledCheckpoint[chk.SequenceNumberKey] = &types.AttributeValueMemberS{
 			Value: checkpoint,
 		}
@@ -241,9 +259,64 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 	shard.AssignedTo = newAssignTo
 	shard.LeaseTimeout = newLeaseTimeout
 	shard.ClaimRequest = ""
+	shard.Checkpoint = checkpoint
 	shard.Mux.Unlock()
 
 	return nil
+}
+
+// renewLease extends this worker's lease with an UpdateItem that sets only the
+// lease timeout, conditional on the lease being unchanged since it was read.
+// The checkpoint is left alone: the record processor writes it, possibly while
+// the renewal is in flight (polling renews in its own goroutine), and writing
+// back the in-memory one read before could roll a newer one back. A claim
+// another worker places meanwhile is kept, so the next renewal sees it and the
+// shard is handed over. A claim read here is stale or this worker's own (a
+// live claim by another worker returned ErrShardClaimed), and is removed.
+func (checkpointer *DynamoCheckpoint) renewLease(shard *par.ShardStatus, owner, leaseTimeout, claimRequest string, newLeaseTimeout time.Time) error {
+	update := "SET " + chk.LeaseTimeoutKey + " = :new_lease_timeout"
+	if claimRequest != "" {
+		update += " REMOVE " + chk.ClaimRequestKey
+	}
+	input := &dynamodb.UpdateItemInput{
+		TableName: aws.String(checkpointer.TableName),
+		Key: map[string]types.AttributeValue{
+			chk.LeaseKeyKey: &types.AttributeValueMemberS{Value: shard.ID},
+		},
+		UpdateExpression:    aws.String(update),
+		ConditionExpression: aws.String(chk.LeaseOwnerKey + " = :assigned_to AND " + chk.LeaseTimeoutKey + " = :lease_timeout"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":assigned_to":       &types.AttributeValueMemberS{Value: owner},
+			":lease_timeout":     &types.AttributeValueMemberS{Value: leaseTimeout},
+			":new_lease_timeout": &types.AttributeValueMemberS{Value: newLeaseTimeout.Format(time.RFC3339Nano)},
+		},
+	}
+	if _, err := checkpointer.svc.UpdateItem(context.Background(), input); err != nil {
+		var conditionalCheckErr *types.ConditionalCheckFailedException
+		if errors.As(err, &conditionalCheckErr) {
+			return chk.ErrLeaseNotAcquired{Cause: conditionalCheckErr.ErrorMessage()}
+		}
+		return err
+	}
+
+	shard.Mux.Lock()
+	shard.AssignedTo = owner
+	shard.LeaseTimeout = newLeaseTimeout
+	shard.ClaimRequest = ""
+	shard.Mux.Unlock()
+	return nil
+}
+
+// checkpointIs returns a condition that the stored checkpoint is still the
+// given one, and adds its value. An empty checkpoint matches a missing one
+// and an empty one, as with Redis: ClaimShard used to store "" on a shard
+// that had no checkpoint yet.
+func checkpointIs(checkpoint string, values map[string]types.AttributeValue) string {
+	values[":checkpoint"] = &types.AttributeValueMemberS{Value: checkpoint}
+	if checkpoint == "" {
+		return "(attribute_not_exists(" + chk.SequenceNumberKey + ") OR " + chk.SequenceNumberKey + " = :checkpoint)"
+	}
+	return chk.SequenceNumberKey + " = :checkpoint"
 }
 
 // CheckpointSequence writes the shard's checkpoint (and parent shard ID, if
@@ -456,30 +529,28 @@ func (checkpointer *DynamoCheckpoint) ClaimShard(shard *par.ShardStatus, claimID
 		chk.LeaseTimeoutKey: &types.AttributeValueMemberS{
 			Value: leaseTimeoutString,
 		},
-		chk.SequenceNumberKey: &types.AttributeValueMemberS{
-			Value: shard.Checkpoint,
-		},
 		chk.ClaimRequestKey: &types.AttributeValueMemberS{
 			Value: claimID,
 		},
+	}
+	// No empty checkpoint: a shard that has none yet keeps having none.
+	if checkpoint := shard.GetCheckpoint(); checkpoint != "" {
+		marshalledCheckpoint[chk.SequenceNumberKey] = &types.AttributeValueMemberS{Value: checkpoint}
 	}
 
 	if leaseOwner := shard.GetLeaseOwner(); leaseOwner == "" {
 		conditionalExpression += " AND attribute_not_exists(AssignedTo)"
 	} else {
 		marshalledCheckpoint[chk.LeaseOwnerKey] = &types.AttributeValueMemberS{Value: leaseOwner}
-		conditionalExpression += "AND AssignedTo = :assigned_to"
+		conditionalExpression += " AND AssignedTo = :assigned_to"
 		expressionAttributeValues[":assigned_to"] = &types.AttributeValueMemberS{Value: leaseOwner}
 	}
 
-	if checkpoint := shard.GetCheckpoint(); checkpoint == "" {
-		conditionalExpression += " AND attribute_not_exists(Checkpoint)"
-	} else if checkpoint == chk.ShardEnd {
+	if checkpoint := shard.GetCheckpoint(); checkpoint == chk.ShardEnd {
 		conditionalExpression += " AND Checkpoint <> :checkpoint"
 		expressionAttributeValues[":checkpoint"] = &types.AttributeValueMemberS{Value: chk.ShardEnd}
 	} else {
-		conditionalExpression += " AND Checkpoint = :checkpoint"
-		expressionAttributeValues[":checkpoint"] = &types.AttributeValueMemberS{Value: checkpoint}
+		conditionalExpression += " AND " + checkpointIs(checkpoint, expressionAttributeValues)
 	}
 
 	if shard.ParentShardId == "" {
@@ -633,6 +704,10 @@ func (checkpointer *DynamoCheckpoint) waitUntilTableActive() error {
 }
 
 func (checkpointer *DynamoCheckpoint) conditionalUpdate(conditionExpression string, expressionAttributeValues map[string]types.AttributeValue, item map[string]types.AttributeValue) error {
+	if len(expressionAttributeValues) == 0 {
+		// DynamoDB rejects an empty map ("ExpressionAttributeValues must not be empty").
+		expressionAttributeValues = nil
+	}
 	return checkpointer.putItem(&dynamodb.PutItemInput{
 		ConditionExpression:       aws.String(conditionExpression),
 		TableName:                 aws.String(checkpointer.TableName),

@@ -376,8 +376,10 @@ func (w *Worker) acquireLeases() []*par.ShardStatus {
 		}
 
 		if err := w.checkpointer.GetLease(shard, w.workerID); err != nil {
-			// cannot get lease on the shard
-			if !errors.As(err, &chk.ErrLeaseNotAcquired{}) {
+			// cannot get lease on the shard. Another worker's claim is expected
+			// with lease stealing: the Redis release keeps the lease timeout, so
+			// a released, claimed shard isn't always skipped above.
+			if !errors.As(err, &chk.ErrLeaseNotAcquired{}) && !isShardClaimed(err) {
 				log.Errorf("Cannot get lease: %+v", err)
 			}
 			continue

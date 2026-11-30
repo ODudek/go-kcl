@@ -127,53 +127,33 @@ func TestGetLease_ScriptError(t *testing.T) {
 	assert.Contains(t, err.Error(), "getLease script error")
 }
 
+// The script itself runs against miniredis in scripts_test.go; these cover
+// how its results are mapped.
 func TestCheckpointSequence_Success(t *testing.T) {
-	mock := newMockRedisClient()
-	cp := newTestCheckpointer(mock, newMockScripter())
+	scripter := newMockScripter()
+	cp := newTestCheckpointer(newMockRedisClient(), scripter)
+	scripter.setResult(cp.checkpointScript, "OK", nil)
 
 	shard := newShard("shard-001")
 	shard.SetCheckpoint("seq-123")
-	shard.SetLeaseOwner("worker-1")
-	shard.SetLeaseTimeout(time.Now().UTC())
-
-	err := cp.CheckpointSequence(shard)
-	require.NoError(t, err)
-
-	key := cp.shardKey("shard-001")
-	assert.Equal(t, "seq-123", mock.data[key][chk.SequenceNumberKey])
-	assert.Equal(t, "worker-1", mock.data[key][chk.LeaseOwnerKey])
-	assert.Equal(t, "shard-001", mock.data[key][chk.LeaseKeyKey])
-	assert.True(t, mock.sets[cp.registryKey()]["shard-001"])
+	require.NoError(t, cp.CheckpointSequence(shard))
 }
 
-func TestCheckpointSequence_WithParentShard(t *testing.T) {
-	mock := newMockRedisClient()
-	cp := newTestCheckpointer(mock, newMockScripter())
+func TestCheckpointSequence_NotTheLeaseOwner(t *testing.T) {
+	scripter := newMockScripter()
+	cp := newTestCheckpointer(newMockRedisClient(), scripter)
+	scripter.setResult(cp.checkpointScript, "CONDITIONAL_CHECK_FAILED:not the lease owner", nil)
 
-	shard := newShard("shard-001")
-	shard.ParentShardId = "shard-000"
-	shard.SetCheckpoint("seq-456")
-	shard.SetLeaseOwner("worker-1")
-	shard.SetLeaseTimeout(time.Now().UTC())
-
-	err := cp.CheckpointSequence(shard)
-	require.NoError(t, err)
-
-	key := cp.shardKey("shard-001")
-	assert.Equal(t, "shard-000", mock.data[key][chk.ParentShardIdKey])
+	err := cp.CheckpointSequence(newShard("shard-001"))
+	require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
 }
 
-func TestCheckpointSequence_HSetError(t *testing.T) {
-	mock := newMockRedisClient()
-	mock.hsetErr = errors.New("write error")
-	cp := newTestCheckpointer(mock, newMockScripter())
+func TestCheckpointSequence_ScriptError(t *testing.T) {
+	scripter := newMockScripter()
+	cp := newTestCheckpointer(newMockRedisClient(), scripter)
+	scripter.setResult(cp.checkpointScript, nil, errors.New("write error"))
 
-	shard := newShard("shard-001")
-	shard.SetCheckpoint("seq-123")
-	shard.SetLeaseOwner("worker-1")
-	shard.SetLeaseTimeout(time.Now().UTC())
-
-	err := cp.CheckpointSequence(shard)
+	err := cp.CheckpointSequence(newShard("shard-001"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "checkpoint sequence failed")
 }
@@ -526,21 +506,6 @@ func TestRemoveLeaseInfo_DelError(t *testing.T) {
 	err := cp.RemoveLeaseInfo("shard-001")
 	require.Error(t, err)
 	assert.Equal(t, "delete error", err.Error())
-}
-
-func TestCheckpointSequence_SAddError(t *testing.T) {
-	mock := newMockRedisClient()
-	mock.saddErr = errors.New("sadd error")
-	cp := newTestCheckpointer(mock, newMockScripter())
-
-	shard := newShard("shard-001")
-	shard.SetCheckpoint("seq-123")
-	shard.SetLeaseOwner("worker-1")
-	shard.SetLeaseTimeout(time.Now().UTC())
-
-	err := cp.CheckpointSequence(shard)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "shard registry add failed")
 }
 
 // An unassigned shard is skipped, not an error: the worker's normal lease path

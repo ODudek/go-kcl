@@ -82,13 +82,43 @@ func (sc *commonShardConsumer) releaseLease(shard string) {
 	sc.mService.LeaseLost(sc.shard.ID)
 }
 
+// isShardClaimed reports whether a lease renewal failed because another worker
+// has a live claim on the shard: lease stealing is handing it over. The
+// checkpointers return ErrShardClaimed as a plain message, so wrapped errors
+// are unwrapped and compared by message.
+func isShardClaimed(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err.Error() == chk.ErrShardClaimed {
+			return true
+		}
+	}
+	return false
+}
+
+// handOverClaimedShard shuts the record processor down with ZOMBIE once
+// another worker has claimed the shard. This worker still holds the lease (the
+// claim only blocks its renewal), so the processor can checkpoint what it has
+// processed and the new owner doesn't read it again. The caller then returns
+// and releases the lease, and the claimer takes the shard on its next
+// acquireLeases pass.
+//
+// If the claim is noticed late (e.g. after a slow batch), the lease may have
+// expired and the claimer may own the shard by now. Shutdown is still called,
+// so the processor can release its resources; a checkpoint it makes then fails
+// with ErrLeaseNotAcquired (both checkpointers only write while this worker
+// holds the lease), and the release leaves the new owner's lease alone.
+func (sc *commonShardConsumer) handOverClaimedShard(recordCheckpointer kcl.IRecordProcessorCheckpointer) {
+	sc.kclConfig.Logger.Infof("Shard %s was claimed by another worker, handing it over", sc.shard.ID)
+	sc.recordProcessor.Shutdown(&kcl.ShutdownInput{ShutdownReason: kcl.ZOMBIE, Checkpointer: recordCheckpointer})
+}
+
 // canRetryLeaseRenewal reports whether a failed lease renewal can be tried
 // again at retryAt instead of giving the shard up: the lease was not lost to
 // another worker, and is still held at retryAt. A short outage of the
 // checkpoint store then no longer stops the consumer, releases the lease and
 // makes the shard be reprocessed from its last checkpoint.
 func (sc *commonShardConsumer) canRetryLeaseRenewal(err error, retryAt time.Time) bool {
-	if errors.As(err, &chk.ErrLeaseNotAcquired{}) || err.Error() == chk.ErrShardClaimed {
+	if errors.As(err, &chk.ErrLeaseNotAcquired{}) || isShardClaimed(err) {
 		return false
 	}
 	return retryAt.Before(sc.shard.GetLeaseTimeout())
