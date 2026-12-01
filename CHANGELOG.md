@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-01
+
+### Added
+
+- `checkpoint.ErrClaimedByAnotherWorker`: the error `GetLease` returns when another worker has a live claim on the shard, for `errors.Is`. Its message is still `ErrShardClaimed`, and the worker still recognises a plain error with that message, so custom checkpointers keep working.
+
+### Fixed
+
+- **The polling consumer no longer delays a shutdown or a handover while it retries or idles.** It checked for a shutdown and a failed lease renewal (including a claim) only after a successful read. Its waits between reads were plain sleeps, and its Kinesis calls (`GetRecords`, and `GetShardIterator` when renewing an expired iterator) couldn't be cancelled, including the AWS SDK's own retries of a throttled request. So under sustained throttling a claim went unnoticed: the consumer kept retrying until the retries ran out, then failed with the throttling error and released the lease without calling `Shutdown(ZOMBIE)`, possibly after the lease had expired. A shutdown waited as long. The KMS backoff alone grows to 3.2s with the default `MaxRetryCount` and has no cap. Now the check runs before every read, and a shutdown or a failed renewal ends every wait (throttling, local TPS limit, byte budget, KMS backoff, idle time between reads) and cancels any `GetRecords` or `GetShardIterator` call in progress, the first one included. Only the record processor's own work (`Initialize`, `ProcessRecords`) and calls to the checkpoint store can still delay it. A consumer whose worker is already shutting down when it starts now calls `Shutdown(REQUESTED)` without reading first.
+- **A child shard's consumer stops waiting for its parent shard on a shutdown** (polling and fan-out). It polled the parent with a plain sleep (`ParentShardPollIntervalMillis`, 10s by default) until the parent was finished, so a shutdown waited for it.
+- **`MaxRecords` is capped at the Kinesis maximum (10000) when it is converted to the `GetRecords` limit**, and a value below 1 falls back to the default (10000). `WithMaxRecords` already rejects such values, but a value set on the field directly could overflow the `int32` (gosec G115); the 0.2.1 fix only covered `WithMaxRecords`.
+
 ## [0.8.0] - 2026-11-30
 
 ### Upgrade notes

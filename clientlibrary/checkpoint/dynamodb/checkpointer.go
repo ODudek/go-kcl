@@ -141,7 +141,7 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 			claimRequest = currentCheckpointClaimRequest.(*types.AttributeValueMemberS).Value
 			if newAssignTo != claimRequest && !isClaimRequestExpired {
 				checkpointer.log.Debugf("another worker: %s has a claim on this shard. Not going to renew the lease", claimRequest)
-				return errors.New(chk.ErrShardClaimed)
+				return chk.ErrClaimedByAnotherWorker
 			}
 		}
 	}
@@ -272,7 +272,7 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 // back the in-memory one read before could roll a newer one back. A claim
 // another worker places meanwhile is kept, so the next renewal sees it and the
 // shard is handed over. A claim read here is stale or this worker's own (a
-// live claim by another worker returned ErrShardClaimed), and is removed.
+// live claim by another worker returned ErrClaimedByAnotherWorker), and is removed.
 func (checkpointer *DynamoCheckpoint) renewLease(shard *par.ShardStatus, owner, leaseTimeout, claimRequest string, newLeaseTimeout time.Time) error {
 	update := "SET " + chk.LeaseTimeoutKey + " = :new_lease_timeout"
 	if claimRequest != "" {

@@ -83,10 +83,14 @@ func (sc *commonShardConsumer) releaseLease(shard string) {
 }
 
 // isShardClaimed reports whether a lease renewal failed because another worker
-// has a live claim on the shard: lease stealing is handing it over. The
-// checkpointers return ErrShardClaimed as a plain message, so wrapped errors
-// are unwrapped and compared by message.
+// has a live claim on the shard: lease stealing is handing it over. A custom
+// Checkpointer may still return a plain error with the ErrShardClaimed message,
+// so that is matched too, wrapped or not. errors.Is also covers errors.Join
+// trees, which the Unwrap loop doesn't follow.
 func isShardClaimed(err error) bool {
+	if errors.Is(err, chk.ErrClaimedByAnotherWorker) {
+		return true
+	}
 	for ; err != nil; err = errors.Unwrap(err) {
 		if err.Error() == chk.ErrShardClaimed {
 			return true
@@ -161,8 +165,13 @@ func (sc *commonShardConsumer) getStartingPosition() (*types.StartingPosition, e
 	}, nil
 }
 
-// Need to wait until the parent shard finished
-func (sc *commonShardConsumer) waitOnParentShard() error {
+// errConsumerStopped is returned by waitOnParentShard when the worker shuts
+// down while the consumer waits; the consumer then just returns.
+var errConsumerStopped = errors.New("consumer stopped")
+
+// waitOnParentShard waits until the parent shard, if any, has been fully
+// processed, or until stop is closed.
+func (sc *commonShardConsumer) waitOnParentShard(stop <-chan struct{}) error {
 	if len(sc.shard.ParentShardId) == 0 {
 		return nil
 	}
@@ -182,7 +191,13 @@ func (sc *commonShardConsumer) waitOnParentShard() error {
 			return nil
 		}
 
-		time.Sleep(time.Duration(sc.kclConfig.ParentShardPollIntervalMillis) * time.Millisecond)
+		timer := time.NewTimer(time.Duration(sc.kclConfig.ParentShardPollIntervalMillis) * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-stop:
+			timer.Stop()
+			return errConsumerStopped
+		}
 	}
 }
 

@@ -195,7 +195,7 @@ func TestGetLeaseShardClaimed(t *testing.T) {
 		LeaseTimeout: leaseTimeout,
 		Mux:          &sync.RWMutex{},
 	}, "abcd-efgh")
-	if err == nil || err.Error() != chk.ErrShardClaimed {
+	if !errors.Is(err, chk.ErrClaimedByAnotherWorker) {
 		t.Errorf("Got a lease when it was already claimed by by ijkl-mnop: %s", err)
 	}
 
@@ -242,7 +242,7 @@ func TestGetLeaseClaimRequestExpiredOwner(t *testing.T) {
 		LeaseTimeout: leaseTimeout,
 		Mux:          &sync.RWMutex{},
 	}, "abcd-efgh")
-	if err == nil || err.Error() != chk.ErrShardClaimed {
+	if !errors.Is(err, chk.ErrClaimedByAnotherWorker) {
 		t.Errorf("Got a lease when it was already claimed by ijkl-mnop: %s", err)
 	}
 }
