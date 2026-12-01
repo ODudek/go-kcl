@@ -30,6 +30,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kinesis/types"
 
 	chk "github.com/ODudek/go-kcl/clientlibrary/checkpoint"
+	"github.com/ODudek/go-kcl/clientlibrary/config"
 	kcl "github.com/ODudek/go-kcl/clientlibrary/interfaces"
 	"github.com/ODudek/go-kcl/clientlibrary/metrics"
 )
@@ -69,7 +70,7 @@ type PollingShardConsumer struct {
 	bytesRead     int
 }
 
-func (sc *PollingShardConsumer) getShardIterator() (*string, error) {
+func (sc *PollingShardConsumer) getShardIterator(ctx context.Context) (*string, error) {
 	startPosition, err := sc.getStartingPosition()
 	if err != nil {
 		return nil, err
@@ -83,7 +84,7 @@ func (sc *PollingShardConsumer) getShardIterator() (*string, error) {
 		StreamName:             &sc.streamName,
 	}
 
-	iterResp, err := sc.kc.GetShardIterator(context.TODO(), shardIterArgs)
+	iterResp, err := sc.kc.GetShardIterator(ctx, shardIterArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +105,10 @@ func (sc *PollingShardConsumer) getRecords() error {
 	log := sc.kclConfig.Logger
 
 	// If the shard is child shard, need to wait until the parent finished.
-	if err := sc.waitOnParentShard(); err != nil {
+	if err := sc.waitOnParentShard(*sc.stop); err != nil {
+		if errors.Is(err, errConsumerStopped) {
+			return nil
+		}
 		// If parent shard has been deleted by Kinesis system already, just ignore the error.
 		if err != chk.ErrSequenceIDNotFound {
 			log.Errorf("Error in waiting for parent shard: %v to finish. Error: %+v", sc.shard.ParentShardId, err)
@@ -112,7 +116,7 @@ func (sc *PollingShardConsumer) getRecords() error {
 		}
 	}
 
-	shardIterator, err := sc.getShardIterator()
+	shardIterator, err := sc.getShardIterator(ctx)
 	if err != nil {
 		log.Errorf("Unable to get shard iterator for %s: %v", sc.shard.ID, err)
 		return err
@@ -134,22 +138,77 @@ func (sc *PollingShardConsumer) getRecords() error {
 	sc.bytesRead = 0
 	sc.remBytes = MaxBytes
 
+	// reads is cancelled on a shutdown or when the lease renewal fails (e.g.
+	// another worker claimed the shard). It ends the waits between reads and a
+	// Kinesis call in progress, including the SDK's own retries, so neither
+	// holds up a shutdown or a handover; the check at the top of the loop then
+	// handles it.
+	reads, stopReads := context.WithCancel(ctx)
+	defer stopReads()
+
 	// starting async lease renewal thread
 	leaseRenewalErrChan := make(chan error, 1)
 	go func() {
 		leaseRenewalErrChan <- sc.renewLease(ctx)
+		stopReads()
 	}()
+	go func() {
+		select {
+		case <-*sc.stop:
+			stopReads()
+		case <-reads.Done():
+		}
+	}()
+	// WithMaxRecords enforces the Kinesis range; the field can also be set
+	// directly, or left unset in a hand-built config.
+	maxRecords := sc.kclConfig.MaxRecords
+	if maxRecords < 1 {
+		maxRecords = config.DefaultMaxRecords
+	}
+	limit := int32(min(maxRecords, config.MaxMaxRecords))
+	// wait sleeps for d, or until reads is cancelled.
+	wait := func(d time.Duration) {
+		if d <= 0 {
+			return
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-reads.Done():
+		}
+	}
 	for {
+		// Checked before every read, including after each retry wait, so a
+		// shutdown or a handover isn't held up until the retries run out.
+		select {
+		case <-*sc.stop:
+			shutdownInput := &kcl.ShutdownInput{ShutdownReason: kcl.REQUESTED, Checkpointer: recordCheckpointer}
+			sc.recordProcessor.Shutdown(shutdownInput)
+			return nil
+		case leaseRenewalErr := <-leaseRenewalErrChan:
+			if isShardClaimed(leaseRenewalErr) {
+				sc.handOverClaimedShard(recordCheckpointer)
+				return nil
+			}
+			return leaseRenewalErr
+		default:
+		}
+
 		getRecordsStartTime := time.Now()
 
-		log.Debugf("Trying to read %d record from iterator: %v", sc.kclConfig.MaxRecords, aws.ToString(shardIterator))
+		log.Debugf("Trying to read %d record from iterator: %v", limit, aws.ToString(shardIterator))
 
 		// Get records from stream and retry as needed
 		getRecordsArgs := &kinesis.GetRecordsInput{
-			Limit:         aws.Int32(int32(sc.kclConfig.MaxRecords)),
+			Limit:         aws.Int32(limit),
 			ShardIterator: shardIterator,
 		}
-		getResp, coolDownPeriod, err := sc.callGetRecordsAPI(getRecordsArgs)
+		getResp, coolDownPeriod, err := sc.callGetRecordsAPI(reads, getRecordsArgs)
+		if err != nil && reads.Err() != nil {
+			// Cancelled by a shutdown or a failed lease renewal.
+			continue
+		}
 		if err != nil {
 			// aws-sdk-go-v2 https://github.com/aws/aws-sdk-go-v2/blob/main/CHANGELOG.md#error-handling
 			var throughputExceededErr *types.ProvisionedThroughputExceededException
@@ -164,17 +223,17 @@ func (sc *PollingShardConsumer) getRecords() error {
 				// If there is insufficient provisioned throughput on the stream,
 				// subsequent calls made within the next 1 second throw ProvisionedThroughputExceededException.
 				// ref: https://docs.aws.amazon.com/streams/latest/dev/service-sizes-and-limits.html
-				sc.waitASecond(sc.currTime)
+				wait(sc.untilASecondAfter(sc.currTime))
 				continue
 			}
 			if err == errLocalTPSExceeded {
 				log.Infof("errLocalTPSExceeded so sleep for a second")
-				sc.waitASecond(sc.currTime)
+				wait(sc.untilASecondAfter(sc.currTime))
 				continue
 			}
 			if err == errMaxBytesExceeded {
 				log.Infof("errMaxBytesExceeded so sleep for %+v seconds", coolDownPeriod)
-				time.Sleep(time.Duration(coolDownPeriod) * time.Second)
+				wait(time.Duration(coolDownPeriod) * time.Second)
 				continue
 			}
 			if errors.As(err, &kmsThrottlingErr) {
@@ -188,13 +247,16 @@ func (sc *PollingShardConsumer) getRecords() error {
 				}
 				// exponential backoff
 				// https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Programming.Errors.html#Programming.Errors.RetryAndBackoff
-				time.Sleep(time.Duration(math.Exp2(float64(retriedErrors))*100) * time.Millisecond)
+				wait(time.Duration(math.Exp2(float64(retriedErrors))*100) * time.Millisecond)
 				continue
 			}
 			var expiredIteratorErr *types.ExpiredIteratorException
 			if errors.As(err, &expiredIteratorErr) {
 				log.Infof("Iterator expired for shard %s, renewing iterator from checkpoint", sc.shard.ID)
-				newIterator, iterErr := sc.getShardIterator()
+				newIterator, iterErr := sc.getShardIterator(reads)
+				if iterErr != nil && reads.Err() != nil {
+					continue
+				}
 				if iterErr != nil {
 					log.Errorf("Failed to renew iterator for shard %s: %+v", sc.shard.ID, iterErr)
 					return iterErr
@@ -226,30 +288,14 @@ func (sc *PollingShardConsumer) getRecords() error {
 		// This value is only used when no records are returned; if records are returned, it should immediately
 		// retrieve the next set of records.
 		if len(getResp.Records) == 0 && aws.ToInt64(getResp.MillisBehindLatest) < int64(sc.kclConfig.IdleTimeBetweenReadsInMillis) {
-			time.Sleep(time.Duration(sc.kclConfig.IdleTimeBetweenReadsInMillis) * time.Millisecond)
-		}
-
-		select {
-		case <-*sc.stop:
-			shutdownInput := &kcl.ShutdownInput{ShutdownReason: kcl.REQUESTED, Checkpointer: recordCheckpointer}
-			sc.recordProcessor.Shutdown(shutdownInput)
-			return nil
-		case leaseRenewalErr := <-leaseRenewalErrChan:
-			if isShardClaimed(leaseRenewalErr) {
-				sc.handOverClaimedShard(recordCheckpointer)
-				return nil
-			}
-			return leaseRenewalErr
-		default:
+			wait(time.Duration(sc.kclConfig.IdleTimeBetweenReadsInMillis) * time.Millisecond)
 		}
 	}
 }
 
-func (sc *PollingShardConsumer) waitASecond(timePassed time.Time) {
-	waitTime := time.Since(timePassed)
-	if waitTime < time.Second {
-		time.Sleep(time.Second - waitTime)
-	}
+// untilASecondAfter returns how long until a second has passed since t.
+func (sc *PollingShardConsumer) untilASecondAfter(t time.Time) time.Duration {
+	return time.Second - time.Since(t)
 }
 
 func (sc *PollingShardConsumer) checkCoolOffPeriod() (int, error) {
@@ -278,7 +324,7 @@ func (sc *PollingShardConsumer) checkCoolOffPeriod() (int, error) {
 	return 0, nil
 }
 
-func (sc *PollingShardConsumer) callGetRecordsAPI(gri *kinesis.GetRecordsInput) (*kinesis.GetRecordsOutput, int, error) {
+func (sc *PollingShardConsumer) callGetRecordsAPI(ctx context.Context, gri *kinesis.GetRecordsInput) (*kinesis.GetRecordsOutput, int, error) {
 	if sc.bytesRead != 0 {
 		coolDownPeriod, err := sc.checkCoolOffPeriod()
 		if err != nil {
@@ -294,7 +340,7 @@ func (sc *PollingShardConsumer) callGetRecordsAPI(gri *kinesis.GetRecordsInput) 
 	if sc.callsLeft < 1 {
 		return nil, 0, errLocalTPSExceeded
 	}
-	getResp, err := sc.kc.GetRecords(context.TODO(), gri)
+	getResp, err := sc.kc.GetRecords(ctx, gri)
 	sc.callsLeft--
 
 	if err != nil {

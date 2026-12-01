@@ -97,8 +97,8 @@ func TestGetLease_ShardClaimed(t *testing.T) {
 
 	shard := newShard("shard-001")
 	err := cp.GetLease(shard, "worker-1")
-	require.Error(t, err)
-	assert.Equal(t, chk.ErrShardClaimed, err.Error())
+	require.ErrorIs(t, err, chk.ErrClaimedByAnotherWorker)
+	assert.Equal(t, chk.ErrShardClaimed, err.Error(), "the message is unchanged")
 }
 
 func TestGetLease_LeaseNotAcquired(t *testing.T) {

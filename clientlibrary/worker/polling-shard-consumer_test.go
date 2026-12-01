@@ -46,7 +46,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	gri := kinesis.GetRecordsInput{
 		ShardIterator: aws.String("shard-iterator-01"),
 	}
-	out, _, err := psc.callGetRecordsAPI(&gri)
+	out, _, err := psc.callGetRecordsAPI(context.Background(), &gri)
 	assert.Nil(t, err)
 	assert.Equal(t, &ret, out)
 	m1.AssertExpectations(t)
@@ -60,7 +60,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	rateLimitTimeSince = func(t time.Time) time.Duration {
 		return 500 * time.Millisecond
 	}
-	out2, _, err2 := psc2.callGetRecordsAPI(&gri)
+	out2, _, err2 := psc2.callGetRecordsAPI(context.Background(), &gri)
 	assert.Nil(t, out2)
 	assert.ErrorIs(t, err2, errLocalTPSExceeded)
 	m2.AssertExpectations(t)
@@ -77,7 +77,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	rateLimitTimeSince = func(t time.Time) time.Duration {
 		return 2 * time.Second
 	}
-	out3, checkSleepVal, err3 := psc3.callGetRecordsAPI(&gri)
+	out3, checkSleepVal, err3 := psc3.callGetRecordsAPI(context.Background(), &gri)
 	assert.Nil(t, err3)
 	assert.Equal(t, checkSleepVal, 0)
 	assert.Equal(t, &ret3, out3)
@@ -101,7 +101,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	rateLimitTimeNow = func() time.Time {
 		return testTime.Add(time.Second)
 	}
-	out4, checkSleepVal2, err4 := psc4.callGetRecordsAPI(&gri)
+	out4, checkSleepVal2, err4 := psc4.callGetRecordsAPI(context.Background(), &gri)
 	assert.Nil(t, err4)
 	assert.Equal(t, &ret4, out4)
 	m4.AssertExpectations(t)
@@ -127,7 +127,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	rateLimitTimeNow = func() time.Time {
 		return testTime2.Add(time.Second * 3)
 	}
-	out5, checkSleepVal3, err5 := psc5.callGetRecordsAPI(&gri)
+	out5, checkSleepVal3, err5 := psc5.callGetRecordsAPI(context.Background(), &gri)
 	assert.Nil(t, err5)
 	assert.Equal(t, checkSleepVal3, 0)
 	assert.Equal(t, &ret5, out5)
@@ -151,7 +151,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	rateLimitTimeNow = func() time.Time {
 		return testTime3.Add(time.Second / 5)
 	}
-	out6, checkSleepVal4, err6 := psc6.callGetRecordsAPI(&gri)
+	out6, checkSleepVal4, err6 := psc6.callGetRecordsAPI(context.Background(), &gri)
 	assert.Nil(t, err6)
 	assert.Equal(t, &ret6, out6)
 	m5.AssertExpectations(t)
@@ -171,7 +171,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	rateLimitTimeSince = func(t time.Time) time.Duration {
 		return 2 * time.Second
 	}
-	out7, checkSleepVal7, err7 := psc7.callGetRecordsAPI(&gri)
+	out7, checkSleepVal7, err7 := psc7.callGetRecordsAPI(context.Background(), &gri)
 	assert.Equal(t, err7, testGetRecordsError)
 	assert.Equal(t, checkSleepVal7, 0)
 	assert.Equal(t, out7, &ret7)

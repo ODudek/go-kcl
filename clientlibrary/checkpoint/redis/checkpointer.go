@@ -212,7 +212,7 @@ func (c *RedisCheckpoint) GetLease(shard *par.ShardStatus, newAssignTo string) e
 		shard.Mux.Unlock()
 		return nil
 	case resultStr == "SHARD_CLAIMED":
-		return errors.New(chk.ErrShardClaimed)
+		return chk.ErrClaimedByAnotherWorker
 	case strings.HasPrefix(resultStr, "LEASE_NOT_ACQUIRED:"):
 		reason := strings.TrimPrefix(resultStr, "LEASE_NOT_ACQUIRED:")
 		return chk.ErrLeaseNotAcquired{Cause: reason}

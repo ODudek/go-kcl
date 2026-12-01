@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	chk "github.com/ODudek/go-kcl/clientlibrary/checkpoint"
+	"github.com/ODudek/go-kcl/clientlibrary/config"
 )
 
 // These tests run the Lua scripts against miniredis; the other tests in this
@@ -18,12 +19,18 @@ import (
 func newMiniredisCheckpointer(t *testing.T) (*RedisCheckpoint, *miniredis.Miniredis) {
 	t.Helper()
 	mr := miniredis.RunT(t)
+	return checkpointerFor(t, mr, "worker-1"), mr
+}
+
+// checkpointerFor returns a checkpointer for worker on the given server, e.g.
+// another worker sharing the same lease table.
+func checkpointerFor(t *testing.T, mr *miniredis.Miniredis, worker string) *RedisCheckpoint {
+	t.Helper()
 	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 
-	cfg := newTestConfig().WithLeaseStealing(true)
-	cp := NewRedisCheckpoint(cfg, RedisConfig{Address: mr.Addr()}).WithRedisClient(client, client)
-	return cp, mr
+	cfg := config.NewKinesisClientLibConfig("testApp", "testStream", "us-east-1", worker).WithLeaseStealing(true)
+	return NewRedisCheckpoint(cfg, RedisConfig{Address: mr.Addr()}).WithRedisClient(client, client)
 }
 
 func storeShard(t *testing.T, cp *RedisCheckpoint, id string, fields ...string) {
@@ -98,7 +105,7 @@ func TestCheckpointSequence_KeepsAPendingClaim(t *testing.T) {
 	shard.SetLeaseOwner("worker-1")
 	shard.SetLeaseTimeout(leaseTimeout)
 	shard.SetClaimRequest("worker-2")
-	assert.EqualError(t, cp.GetLease(shard, "worker-1"), "shard is already claimed by another node")
+	require.ErrorIs(t, cp.GetLease(shard, "worker-1"), chk.ErrClaimedByAnotherWorker)
 
 	shard.SetCheckpoint("c2")
 	require.NoError(t, cp.CheckpointSequence(shard))
@@ -199,4 +206,106 @@ func TestGetLeaseScript_ComparesLeaseTimeoutsChronologically(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClaimShardScript(t *testing.T) {
+	leaseTimeout := time.Now().Add(5 * time.Second).UTC().Format(time.RFC3339Nano)
+	held := []string{"AssignedTo", "worker-1", "LeaseTimeout", leaseTimeout, "Checkpoint", "c1"}
+
+	t.Run("claims a shard that is unchanged since it was read", func(t *testing.T) {
+		owner, mr := newMiniredisCheckpointer(t)
+		storeShard(t, owner, "s1", held...)
+		cp := checkpointerFor(t, mr, "worker-2")
+		shard := newShard("s1")
+
+		require.NoError(t, cp.ClaimShard(shard, "worker-2"))
+		assert.Equal(t, "worker-2", stored(t, cp, "s1")["ClaimRequest"])
+		assert.Equal(t, "worker-2", shard.GetClaimRequest())
+	})
+	// The claimer must be another worker: a worker's own lease looks
+	// unowned to it (FetchCheckpoint), so its claim fails on "owner mismatch"
+	// before the check under test.
+	t.Run("refuses a shard that already has a claim", func(t *testing.T) {
+		owner, mr := newMiniredisCheckpointer(t)
+		storeShard(t, owner, "s1", append(held, "ClaimRequest", "worker-3")...)
+		cp := checkpointerFor(t, mr, "worker-2")
+
+		err := cp.ClaimShard(newShard("s1"), "worker-2")
+		require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
+		require.ErrorContains(t, err, "claim already exists")
+		assert.Equal(t, "worker-3", stored(t, cp, "s1")["ClaimRequest"])
+	})
+	t.Run("refuses a shard at SHARD_END", func(t *testing.T) {
+		owner, mr := newMiniredisCheckpointer(t)
+		storeShard(t, owner, "s1", "AssignedTo", "worker-1", "LeaseTimeout", leaseTimeout, "Checkpoint", chk.ShardEnd)
+		cp := checkpointerFor(t, mr, "worker-2")
+
+		err := cp.ClaimShard(newShard("s1"), "worker-2")
+		require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
+		require.ErrorContains(t, err, "SHARD_END")
+		assert.Empty(t, stored(t, cp, "s1")["ClaimRequest"])
+	})
+	t.Run("claims a shard without a checkpoint", func(t *testing.T) {
+		owner, mr := newMiniredisCheckpointer(t)
+		storeShard(t, owner, "s1", "AssignedTo", "worker-1", "LeaseTimeout", leaseTimeout)
+		cp := checkpointerFor(t, mr, "worker-2")
+
+		require.NoError(t, cp.ClaimShard(newShard("s1"), "worker-2"))
+		row := stored(t, cp, "s1")
+		assert.Equal(t, "worker-2", row["ClaimRequest"])
+		assert.NotContains(t, row, "Checkpoint", "no empty checkpoint is stored")
+	})
+}
+
+// The script itself compares the expected values ClaimShard read: a shard that
+// changed after the read (checkpoint, renewal, new owner) isn't claimed.
+func TestClaimShardScript_RefusesAShardThatChangedSinceItWasRead(t *testing.T) {
+	leaseTimeout := time.Now().Add(5 * time.Second).UTC().Format(time.RFC3339Nano)
+	stored0 := []string{"AssignedTo", "worker-1", "LeaseTimeout", leaseTimeout, "Checkpoint", "c1"}
+	// args: shardID, claimID, expected lease timeout, owner, checkpoint, parent.
+	for name, tc := range map[string]struct {
+		stored []string
+		args   []interface{}
+		reason string
+	}{
+		"checkpoint changed": {stored0, []interface{}{"s1", "worker-2", leaseTimeout, "worker-1", "c0", ""}, "checkpoint mismatch"},
+		// The claimer read the shard before its first checkpoint.
+		"checkpoint written": {stored0, []interface{}{"s1", "worker-2", leaseTimeout, "worker-1", "", ""}, "checkpoint mismatch"},
+		"lease timeout":      {stored0, []interface{}{"s1", "worker-2", "2000-01-01T00:00:00Z", "worker-1", "c1", ""}, "lease timeout mismatch"},
+		"owner changed":      {stored0, []interface{}{"s1", "worker-2", leaseTimeout, "worker-3", "c1", ""}, "owner mismatch"},
+		// The claimer read the shard while it had no owner.
+		"owner set":      {stored0, []interface{}{"s1", "worker-2", leaseTimeout, "", "c1", ""}, "owner mismatch"},
+		"parent changed": {stored0, []interface{}{"s1", "worker-2", leaseTimeout, "worker-1", "c1", "s0"}, "parent shard mismatch"},
+		"parent set":     {append(append([]string{}, stored0...), "ParentShardId", "s0"), []interface{}{"s1", "worker-2", leaseTimeout, "worker-1", "c1", ""}, "parent shard mismatch"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp, _ := newMiniredisCheckpointer(t)
+			storeShard(t, cp, "s1", tc.stored...)
+
+			res, err := cp.claimShardScript.Run(context.Background(), cp.scripter, []string{cp.shardKey("s1")}, tc.args...).Result()
+			require.NoError(t, err)
+			assert.Equal(t, "CONDITIONAL_CHECK_FAILED:"+tc.reason, res)
+			assert.Empty(t, stored(t, cp, "s1")["ClaimRequest"])
+		})
+	}
+}
+
+func TestRemoveLeaseOwnerScript(t *testing.T) {
+	t.Run("releases this worker's lease and keeps the rest", func(t *testing.T) {
+		cp, _ := newMiniredisCheckpointer(t)
+		storeShard(t, cp, "s1", "AssignedTo", "worker-1", "Checkpoint", "c1", "ClaimRequest", "worker-2")
+
+		require.NoError(t, cp.RemoveLeaseOwner("s1"))
+		row := stored(t, cp, "s1")
+		assert.NotContains(t, row, "AssignedTo")
+		assert.Equal(t, "c1", row["Checkpoint"])
+		assert.Equal(t, "worker-2", row["ClaimRequest"], "a pending claim survives the release")
+	})
+	t.Run("leaves another worker's lease alone", func(t *testing.T) {
+		cp, _ := newMiniredisCheckpointer(t)
+		storeShard(t, cp, "s1", "AssignedTo", "worker-2")
+
+		require.ErrorAs(t, cp.RemoveLeaseOwner("s1"), &chk.ErrLeaseNotAcquired{})
+		assert.Equal(t, "worker-2", stored(t, cp, "s1")["AssignedTo"])
+	})
 }

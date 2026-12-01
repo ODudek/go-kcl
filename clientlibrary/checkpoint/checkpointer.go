@@ -53,10 +53,18 @@ const (
 	// processed and all records delivered.
 	ShardEnd = "SHARD_END"
 
-	// ErrShardClaimed is the error message returned when a lease acquisition fails
-	// because another worker has an active claim on the shard.
+	// ErrShardClaimed is the message of ErrClaimedByAnotherWorker, the error
+	// returned when a lease acquisition fails because another worker has an
+	// active claim on the shard. Match the error with errors.Is; the message is
+	// kept for custom checkpointers that return a plain error with it.
 	ErrShardClaimed = "shard is already claimed by another node"
 )
+
+// ErrClaimedByAnotherWorker is returned by GetLease when another worker has a
+// live claim on the shard (lease stealing): the lease isn't renewed, and the
+// owner hands the shard over. Its message is ErrShardClaimed; match it with
+// errors.Is.
+var ErrClaimedByAnotherWorker = errors.New(ErrShardClaimed)
 
 // ErrLeaseNotAcquired is returned when a worker cannot acquire a lease on a shard,
 // typically because another worker holds an active lease or a claim request is in progress.
@@ -76,6 +84,8 @@ type Checkpointer interface {
 	Init() error
 
 	// GetLease attempts to acquire or renew a lease on the given shard for the specified worker.
+	// When another worker has a live claim on the shard (lease stealing), it returns
+	// ErrClaimedByAnotherWorker (possibly wrapped), so the owner hands the shard over.
 	GetLease(*par.ShardStatus, string) error
 
 	// CheckpointSequence persists the current checkpoint sequence number for the shard.
