@@ -116,8 +116,29 @@ func (sc *PollingShardConsumer) getRecords() error {
 		}
 	}
 
-	shardIterator, err := sc.getShardIterator(ctx)
+	// reads is cancelled on a shutdown or when the lease renewal fails (e.g.
+	// another worker claimed the shard). It ends the waits between reads and a
+	// Kinesis call in progress, including the SDK's own retries, so neither
+	// holds up a shutdown or a handover; the check at the top of the loop then
+	// handles it. It is set up before the first call, so a shutdown doesn't
+	// wait for that one either.
+	reads, stopReads := context.WithCancel(ctx)
+	defer stopReads()
+	go func() {
+		select {
+		case <-*sc.stop:
+			stopReads()
+		case <-reads.Done():
+		}
+	}()
+
+	shardIterator, err := sc.getShardIterator(reads)
 	if err != nil {
+		if reads.Err() != nil {
+			// Shut down before the first read: the record processor hasn't
+			// been initialised, so there is nothing to shut down.
+			return nil
+		}
 		log.Errorf("Unable to get shard iterator for %s: %v", sc.shard.ID, err)
 		return err
 	}
@@ -138,26 +159,11 @@ func (sc *PollingShardConsumer) getRecords() error {
 	sc.bytesRead = 0
 	sc.remBytes = MaxBytes
 
-	// reads is cancelled on a shutdown or when the lease renewal fails (e.g.
-	// another worker claimed the shard). It ends the waits between reads and a
-	// Kinesis call in progress, including the SDK's own retries, so neither
-	// holds up a shutdown or a handover; the check at the top of the loop then
-	// handles it.
-	reads, stopReads := context.WithCancel(ctx)
-	defer stopReads()
-
-	// starting async lease renewal thread
+	// starting async lease renewal thread; a renewal failure cancels reads
 	leaseRenewalErrChan := make(chan error, 1)
 	go func() {
 		leaseRenewalErrChan <- sc.renewLease(ctx)
 		stopReads()
-	}()
-	go func() {
-		select {
-		case <-*sc.stop:
-			stopReads()
-		case <-reads.Done():
-		}
 	}()
 	// WithMaxRecords enforces the Kinesis range; the field can also be set
 	// directly, or left unset in a hand-built config.

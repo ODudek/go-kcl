@@ -501,6 +501,7 @@ func TestIsShardClaimed(t *testing.T) {
 	assert.True(t, isShardClaimed(fmt.Errorf("renewal: %w", chk.ErrClaimedByAnotherWorker)))
 	assert.True(t, isShardClaimed(errors.New(chk.ErrShardClaimed)), "a custom checkpointer's plain error")
 	assert.True(t, isShardClaimed(errors.Join(io.EOF, chk.ErrClaimedByAnotherWorker)), "inside errors.Join")
+	assert.True(t, isShardClaimed(fmt.Errorf("renewal: %w", errors.New(chk.ErrShardClaimed))), "a custom checkpointer's plain error, wrapped")
 	assert.False(t, isShardClaimed(chk.ErrLeaseNotAcquired{Cause: "taken"}))
 	assert.False(t, isShardClaimed(nil))
 }
@@ -606,4 +607,234 @@ func TestPollingConsumer_StopsWaitingForTheParentShardOnShutdown(t *testing.T) {
 		t.Fatal("the wait for the parent shard did not end on shutdown")
 	}
 	assert.Empty(t, rp.reasons, "the processor was never initialised, so it isn't shut down")
+}
+
+// scriptedKinesis answers GetRecords and GetShardIterator with the given
+// functions, and counts the GetRecords calls.
+type scriptedKinesis struct {
+	recordsKinesis
+	mu         sync.Mutex
+	calls      int
+	getRecords func(ctx context.Context, call int) (*kinesis.GetRecordsOutput, error)
+	// getShardIterator, if set, answers every GetShardIterator call after the first.
+	getShardIterator func(ctx context.Context) (*kinesis.GetShardIteratorOutput, error)
+	iterators        int
+}
+
+func (k *scriptedKinesis) GetRecords(ctx context.Context, _ *kinesis.GetRecordsInput, _ ...func(*kinesis.Options)) (*kinesis.GetRecordsOutput, error) {
+	k.mu.Lock()
+	k.calls++
+	call := k.calls
+	k.mu.Unlock()
+	return k.getRecords(ctx, call)
+}
+
+func (k *scriptedKinesis) GetShardIterator(ctx context.Context, in *kinesis.GetShardIteratorInput, opts ...func(*kinesis.Options)) (*kinesis.GetShardIteratorOutput, error) {
+	k.mu.Lock()
+	k.iterators++
+	first := k.iterators == 1
+	k.mu.Unlock()
+	if first || k.getShardIterator == nil {
+		return k.recordsKinesis.GetShardIterator(ctx, in, opts...)
+	}
+	return k.getShardIterator(ctx)
+}
+
+func (k *scriptedKinesis) reads() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.calls
+}
+
+func newScriptedConsumer(kc KinesisSubscriberGetter, cp chk.Checkpointer, rp kcl.IRecordProcessor, stop *chan struct{}) *PollingShardConsumer {
+	cfg := handOverConfig().WithMaxRetryCount(1000)
+	return &PollingShardConsumer{
+		commonShardConsumer: commonShardConsumer{
+			shard: handOverShard(), kc: kc, checkpointer: cp, recordProcessor: rp,
+			kclConfig: cfg, mService: metrics.NoopMonitoringService{},
+		},
+		stop: stop, consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
+	}
+}
+
+func busyRecords(data []byte) *kinesis.GetRecordsOutput {
+	return &kinesis.GetRecordsOutput{
+		Records:            []types.Record{{SequenceNumber: aws.String("s"), Data: data, PartitionKey: aws.String("k")}},
+		NextShardIterator:  aws.String("it"),
+		MillisBehindLatest: aws.Int64(int64(time.Hour / time.Millisecond)), // behind, so no idle wait
+	}
+}
+
+// Each retry wait ends on a shutdown or a claim: the consumer is put into the
+// wait by the reads it needs, then interrupted well before the wait would end.
+func TestPollingConsumer_EachRetryWaitEndsOnShutdownOrClaim(t *testing.T) {
+	waits := map[string]struct {
+		getRecords func(ctx context.Context, call int) (*kinesis.GetRecordsOutput, error)
+		// reads after which the consumer is in a wait of at least a second
+		reads int
+	}{
+		// 5 reads a second, then errLocalTPSExceeded and a wait for the next second.
+		"local TPS limit": {func(context.Context, int) (*kinesis.GetRecordsOutput, error) { return busyRecords([]byte("x")), nil }, kinesisReadTPSLimit},
+		// More than the byte budget per read: the budget goes negative after
+		// the first read, so the second is followed by a cool-down of seconds.
+		"byte budget": {func(context.Context, int) (*kinesis.GetRecordsOutput, error) {
+			return busyRecords(make([]byte, MaxBytes+MaxBytesPerSecond)), nil
+		}, 2},
+		// KMS backoff doubles from 200ms: after the 4th throttled read it is 1.6s.
+		"KMS backoff": {func(context.Context, int) (*kinesis.GetRecordsOutput, error) {
+			return nil, &types.KMSThrottlingException{Message: aws.String("slow down")}
+		}, 4},
+	}
+	for name, w := range waits {
+		for event, want := range map[string]kcl.ShutdownReason{"shutdown": kcl.REQUESTED, "claim": kcl.ZOMBIE} {
+			t.Run(name+"/"+event, func(t *testing.T) {
+				cp := &handOverCheckpointer{}
+				rp := &shutdownProcessor{}
+				stop := make(chan struct{})
+				kc := &scriptedKinesis{getRecords: w.getRecords}
+				sc := newScriptedConsumer(kc, cp, rp, &stop)
+
+				done := make(chan error, 1)
+				go func() { done <- sc.getRecords() }()
+				waitForReads(t, kc.reads, w.reads)
+				time.Sleep(20 * time.Millisecond) // into the wait after the last read
+				start := time.Now()
+				if event == "shutdown" {
+					close(stop)
+				} else {
+					cp.claim()
+				}
+
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(10 * time.Second):
+					if event == "claim" {
+						close(stop)
+					}
+					t.Fatal("the wait was not interrupted")
+				}
+				assert.Less(t, time.Since(start), 500*time.Millisecond, "the wait ends early")
+				assert.Equal(t, []kcl.ShutdownReason{want}, rp.reasons)
+				assert.Equal(t, w.reads, kc.reads(), "no read after the interrupted wait")
+			})
+		}
+	}
+}
+
+// Renewing an expired iterator is cancelled on a shutdown or a claim like a
+// read is, and the processor is still shut down rather than the consumer
+// failing with the cancellation error.
+func TestPollingConsumer_CancelsAnIteratorRenewalInProgress(t *testing.T) {
+	for event, want := range map[string]kcl.ShutdownReason{"shutdown": kcl.REQUESTED, "claim": kcl.ZOMBIE} {
+		t.Run(event, func(t *testing.T) {
+			cp := &handOverCheckpointer{}
+			rp := &shutdownProcessor{}
+			stop := make(chan struct{})
+			renewing := make(chan struct{})
+			var once sync.Once
+			kc := &scriptedKinesis{
+				getRecords: func(context.Context, int) (*kinesis.GetRecordsOutput, error) {
+					return nil, &types.ExpiredIteratorException{Message: aws.String("expired")}
+				},
+				getShardIterator: func(ctx context.Context) (*kinesis.GetShardIteratorOutput, error) {
+					once.Do(func() { close(renewing) })
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			}
+			sc := newScriptedConsumer(kc, cp, rp, &stop)
+
+			done := make(chan error, 1)
+			go func() { done <- sc.getRecords() }()
+			select {
+			case <-renewing:
+			case <-time.After(5 * time.Second):
+				close(stop)
+				t.Fatal("the iterator was not renewed")
+			}
+			if event == "shutdown" {
+				close(stop)
+			} else {
+				cp.claim()
+			}
+
+			select {
+			case err := <-done:
+				require.NoError(t, err, "a cancelled renewal is not an error")
+			case <-time.After(5 * time.Second):
+				if event == "claim" {
+					close(stop)
+				}
+				t.Fatal("the iterator renewal was not cancelled")
+			}
+			assert.Equal(t, []kcl.ShutdownReason{want}, rp.reasons)
+		})
+	}
+}
+
+// The first GetShardIterator call is cancelled on a shutdown too. The record
+// processor hasn't been initialised yet, so it isn't shut down.
+func TestPollingConsumer_CancelsTheFirstIteratorCallOnShutdown(t *testing.T) {
+	rp := &shutdownProcessor{}
+	stop := make(chan struct{})
+	calling := make(chan struct{})
+	kc := &blockingIteratorKinesis{calling: calling}
+	sc := newScriptedConsumer(kc, &handOverCheckpointer{}, rp, &stop)
+
+	done := make(chan error, 1)
+	go func() { done <- sc.getRecords() }()
+	select {
+	case <-calling:
+	case <-time.After(5 * time.Second):
+		t.Fatal("GetShardIterator was not called")
+	}
+	close(stop)
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first GetShardIterator call was not cancelled")
+	}
+	assert.Empty(t, rp.reasons)
+}
+
+// blockingIteratorKinesis blocks every GetShardIterator until it is cancelled.
+type blockingIteratorKinesis struct {
+	recordsKinesis
+	calling chan struct{}
+	once    sync.Once
+}
+
+func (k *blockingIteratorKinesis) GetShardIterator(ctx context.Context, _ *kinesis.GetShardIteratorInput, _ ...func(*kinesis.Options)) (*kinesis.GetShardIteratorOutput, error) {
+	k.once.Do(func() { close(k.calling) })
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// The fan-out consumer of a child shard stops waiting for its parent on a
+// shutdown too.
+func TestFanOutConsumer_StopsWaitingForTheParentShardOnShutdown(t *testing.T) {
+	stop := make(chan struct{})
+	cfg := handOverConfig()
+	cfg.ParentShardPollIntervalMillis = int(time.Hour / time.Millisecond)
+	rp := &shutdownProcessor{}
+	sc := newFanOutConsumer(&parentCheckpointer{}, rp, cfg)
+	sc.shard.ParentShardId = "parent"
+	sc.kc = &recordsKinesis{}
+	sc.stop = &stop
+
+	done := make(chan error, 1)
+	go func() { done <- sc.getRecords() }()
+	time.Sleep(20 * time.Millisecond) // waiting for the parent
+	close(stop)
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait for the parent shard did not end on shutdown")
+	}
+	assert.Empty(t, rp.reasons)
 }

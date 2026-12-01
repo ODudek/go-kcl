@@ -165,7 +165,6 @@ func (sc *commonShardConsumer) getStartingPosition() (*types.StartingPosition, e
 	}, nil
 }
 
-// Need to wait until the parent shard finished
 // errConsumerStopped is returned by waitOnParentShard when the worker shuts
 // down while the consumer waits; the consumer then just returns.
 var errConsumerStopped = errors.New("consumer stopped")
