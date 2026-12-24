@@ -766,11 +766,12 @@ func (w *Worker) getShardIDs(nextToken string, shardInfo map[string]bool) error 
 
 	args := &kinesis.ListShardsInput{}
 
-	// When you have a nextToken, you can't set the streamName
+	// The nextToken identifies the stream: Kinesis refuses the streamName
+	// next to it, and doesn't need the ARN.
 	if nextToken != "" {
 		args.NextToken = aws.String(nextToken)
 	} else {
-		args.StreamName = aws.String(w.streamName)
+		args.StreamName, args.StreamARN = streamIdentifier(w.kclConfig, w.streamName)
 	}
 
 	listShards, err := w.kc.ListShards(context.TODO(), args)

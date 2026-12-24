@@ -27,6 +27,7 @@ package config
 import (
 	"log"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 
@@ -48,16 +49,15 @@ const (
 	// when the application starts for the first time and there is no checkpoint for the shard.
 	DefaultInitialPositionInStream = LATEST
 
-	// DefaultFailoverTimeMillis Fail over time in milliseconds. A worker which does not renew it's lease within this time interval
-	// will be regarded as having problems and it's shards will be assigned to other workers.
-	// For applications that have a large number of shards, this may be set to a higher number to reduce
-	// the number of DynamoDB IOPS required for tracking leases.
+	// DefaultFailoverTimeMillis Fail over time in milliseconds. A worker which does not renew its lease within this time interval
+	// will be regarded as having problems and its shards will be assigned to other workers.
+	// With enhanced fan-out a higher number also means fewer renewals, so fewer requests to the lease table.
 	DefaultFailoverTimeMillis = 10000
 
-	// DefaultLeaseRefreshPeriodMillis Period before the end of lease during which a lease is refreshed by the owner.
+	// DefaultLeaseRefreshPeriodMillis How long before the end of its lease an enhanced fan-out consumer renews it.
 	DefaultLeaseRefreshPeriodMillis = 5000
 
-	// DefaultLeaseRefreshWaitTime is the period of time to wait before async lease renewal attempt
+	// DefaultLeaseRefreshWaitTime is the time in milliseconds between the lease renewals of a polling consumer.
 	DefaultLeaseRefreshWaitTime = 2500
 
 	// DefaultMaxRecords Max records to fetch from Kinesis in a single GetRecords call.
@@ -66,32 +66,21 @@ const (
 	// MaxMaxRecords Upper bound for MaxRecords (Kinesis GetRecords API limit).
 	MaxMaxRecords = 10000
 
-	// DefaultIdleTimeBetweenReadsMillis The default value for how long the {@link ShardConsumer}
-	// should sleep if no records are returned from the call to
+	// DefaultIdleTimeBetweenReadsMillis The default value for how long a polling consumer
+	// should sleep if no records are returned from the call to GetRecords.
 	DefaultIdleTimeBetweenReadsMillis = 1000
 
-	// DefaultDontCallProcessRecordsForEmptyRecordList Don't call processRecords() on the record processor for empty record lists.
+	// DefaultDontCallProcessRecordsForEmptyRecordList The default of CallProcessRecordsEvenForEmptyRecordList: ProcessRecords
+	// isn't called on the record processor for empty record lists.
 	DefaultDontCallProcessRecordsForEmptyRecordList = false
 
 	// DefaultParentShardPollIntervalMillis Interval in milliseconds between polling to check for parent shard completion.
-	// Polling frequently will take up more DynamoDB IOPS and Kinesis ListShards calls (while there are shards
+	// Polling frequently will take up more lease table reads and Kinesis ListShards calls (while there are shards
 	// waiting on completion of parent shards).
 	DefaultParentShardPollIntervalMillis = 10000
 
 	// DefaultShardSyncIntervalMillis Shard sync interval in milliseconds - e.g. wait for this long between shard sync tasks.
 	DefaultShardSyncIntervalMillis = 60000
-
-	// DefaultCleanupLeasesUponShardsCompletion Cleanup leases upon shards completion (don't wait until they expire in Kinesis).
-	// Keeping leases takes some tracking/resources (e.g. they need to be renewed, assigned), so by
-	// default we try to delete the ones we don't need any longer.
-	DefaultCleanupLeasesUponShardsCompletion = true
-
-	// DefaultTaskBackoffTimeMillis Backoff time in milliseconds for Amazon Kinesis Client Library tasks (in the event of failures).
-	DefaultTaskBackoffTimeMillis = 500
-
-	// DefaultValidateSequenceNumberBeforeCheckpointing KCL will validate client provided sequence numbers with a call to Amazon Kinesis before
-	// checkpointing for calls to {@link RecordProcessorCheckpointer#checkpoint(String)} by default.
-	DefaultValidateSequenceNumberBeforeCheckpointing = true
 
 	// DefaultMaxLeasesForWorker The max number of leases (shards) this worker should process.
 	// This can be useful to avoid overloading (and thrashing) a worker when a host has resource constraints
@@ -110,18 +99,13 @@ const (
 	// DefaultInitialLeaseTableWriteCapacity The Amazon DynamoDB table used for tracking leases will be provisioned with this write capacity.
 	DefaultInitialLeaseTableWriteCapacity = 10
 
-	// DefaultSkipShardSyncAtStartupIfLeasesExist The Worker will skip shard sync during initialization if there are one or more leases in the lease table. This
-	// assumes that the shards and leases are in-sync. This enables customers to choose faster startup times (e.g.
-	// during incremental deployments of an application).
-	DefaultSkipShardSyncAtStartupIfLeasesExist = false
-
 	// DefaultShutdownGraceMillis The amount of milliseconds to wait before graceful shutdown forcefully terminates.
 	DefaultShutdownGraceMillis = 5000
 
 	// DefaultEnableLeaseStealing Lease stealing defaults to false for backwards compatibility.
 	DefaultEnableLeaseStealing = false
 
-	// DefaultLeaseStealingIntervalMillis Interval between rebalance tasks defaults to 5 seconds.
+	// DefaultLeaseStealingIntervalMillis How long before its lease expires a shard claimed by another worker is no longer tried.
 	DefaultLeaseStealingIntervalMillis = 5000
 
 	// DefaultLeaseAcquisitionIntervalMillis Wait before the next lease acquisition attempt after the
@@ -129,10 +113,11 @@ const (
 	// meanwhile are picked up in seconds rather than after a full shard sync interval.
 	DefaultLeaseAcquisitionIntervalMillis = 2000
 
-	// DefaultLeaseStealingClaimTimeoutMillis Number of milliseconds to wait before another worker can aquire a claimed shard
+	// DefaultLeaseStealingClaimTimeoutMillis Number of milliseconds after the lease of a claimed shard expired before
+	// a worker other than the claimer can acquire it.
 	DefaultLeaseStealingClaimTimeoutMillis = 120000
 
-	// DefaultLeaseSyncingIntervalMillis Number of milliseconds to wait before syncing with lease table (dynamodDB)
+	// DefaultLeaseSyncingIntervalMillis Number of milliseconds to wait before syncing with the lease table (DynamoDB or Redis)
 	DefaultLeaseSyncingIntervalMillis = 60000
 
 	// DefaultMaxRetryCount The default maximum number of retries in case of error
@@ -160,7 +145,8 @@ type (
 	}
 
 	// KinesisClientLibConfiguration Configuration for the Kinesis Client Library.
-	// Note: There is no need to configure credential provider. Credential can be get from InstanceProfile.
+	// Note: There is no need to configure a credentials provider: without one, the awsclients package uses
+	// the AWS SDK's default chain (environment, shared config files, instance or container role, ...).
 	KinesisClientLibConfiguration struct {
 		// ApplicationName is name of application. Kinesis allows multiple applications to consume the same stream.
 		ApplicationName string
@@ -179,11 +165,17 @@ type (
 		// DynamoDBCredentials is used to access DynamoDB
 		DynamoDBCredentials aws.CredentialsProvider
 
-		// TableName is name of the dynamo db table for managing kinesis stream default to ApplicationName
+		// TableName is the name of the lease table: a DynamoDB table, or part of the key names in Redis. Defaults
+		// to ApplicationName.
 		TableName string
 
 		// StreamName is the name of Kinesis stream
 		StreamName string
+
+		// StreamARN is the ARN of the Kinesis stream (optional, see WithStreamARN). When it is set, the requests to
+		// Kinesis identify the stream by it instead of by StreamName, which consuming a stream of another AWS
+		// account requires. The logs and the metrics keep using StreamName.
+		StreamARN string
 
 		// EnableEnhancedFanOutConsumer enables enhanced fan-out consumer
 		// See: https://docs.aws.amazon.com/streams/latest/dev/enhanced-consumers.html
@@ -205,26 +197,26 @@ type (
 		// InitialPositionInStreamExtended provides actual AT_TIMESTAMP value
 		InitialPositionInStreamExtended InitialPositionInStreamExtended
 
-		// credentials to access Kinesis/Dynamo: https://docs.aws.amazon.com/sdk-for-go/api/aws/credentials/
-		// Note: No need to configure here. Use NewEnvCredentials for testing and EC2RoleProvider for production
-
 		// FailoverTimeMillis Lease duration (leases not renewed within this period will be claimed by others)
 		FailoverTimeMillis int
 
-		// LeaseRefreshPeriodMillis is the period before the end of lease during which a lease is refreshed by the owner.
+		// LeaseRefreshPeriodMillis is how long before the end of its lease an enhanced fan-out consumer renews it.
+		// A polling consumer renews every LeaseRefreshWaitTime instead.
 		LeaseRefreshPeriodMillis int
 
-		// LeaseRefreshWaitTime is the period of time to wait before async lease renewal attempt
+		// LeaseRefreshWaitTime is the time in milliseconds between the lease renewals of a polling consumer. An
+		// enhanced fan-out consumer waits this long before it retries a failed renewal and, with lease stealing,
+		// at most this long between renewals.
 		LeaseRefreshWaitTime int
 
-		// MaxRecords Max records to read per Kinesis getRecords() call
+		// MaxRecords Max records to read per Kinesis GetRecords call
 		MaxRecords int
 
-		// IdleTimeBetweenReadsInMillis Idle time between calls to fetch data from Kinesis
+		// IdleTimeBetweenReadsInMillis Idle time before the next GetRecords call after one that returned no records
 		IdleTimeBetweenReadsInMillis int
 
-		// CallProcessRecordsEvenForEmptyRecordList Call the IRecordProcessor::processRecords() API even if
-		// GetRecords returned an empty record list.
+		// CallProcessRecordsEvenForEmptyRecordList Call IRecordProcessor.ProcessRecords even if
+		// Kinesis returned an empty record list.
 		CallProcessRecordsEvenForEmptyRecordList bool
 
 		// ParentShardPollIntervalMillis The number of milliseconds (with [-50%, +50%] jitter) to wait before the
@@ -238,20 +230,7 @@ type (
 		// ShardSyncIntervalMillis Time between tasks to sync leases and Kinesis shards
 		ShardSyncIntervalMillis int
 
-		// CleanupTerminatedShardsBeforeExpiry Clean up shards we've finished processing (don't wait for expiration)
-		CleanupTerminatedShardsBeforeExpiry bool
-
-		// kinesisClientConfig Client Configuration used by Kinesis client
-		// dynamoDBClientConfig Client Configuration used by DynamoDB client
-		// Note: we will use default client provided by AWS SDK
-
-		// TaskBackoffTimeMillis Backoff period when tasks encounter an exception
-		TaskBackoffTimeMillis int
-
-		// ValidateSequenceNumberBeforeCheckpointing whether KCL should validate client provided sequence numbers
-		ValidateSequenceNumberBeforeCheckpointing bool
-
-		// RegionName The region name for the service
+		// RegionName is the region of the clients that the awsclients package builds, for Kinesis and DynamoDB alike.
 		RegionName string
 
 		// ShutdownGraceMillis The number of milliseconds before graceful shutdown terminates forcefully
@@ -267,15 +246,11 @@ type (
 		// spreads a rebalance over more iterations, at the cost of slower convergence.
 		MaxLeasesToStealAtOneTime int
 
-		// Read capacity to provision when creating the lease table (dynamoDB).
+		// Read capacity to provision when creating the lease table (DynamoDB only).
 		InitialLeaseTableReadCapacity int
 
-		// Write capacity to provision when creating the lease table.
+		// Write capacity to provision when creating the lease table (DynamoDB only).
 		InitialLeaseTableWriteCapacity int
-
-		// Worker should skip syncing shards and leases at startup if leases are present
-		// This is useful for optimizing deployments to large fleets working on a stable stream.
-		SkipShardSyncAtWorkerInitializationIfLeasesExist bool
 
 		// Logger used to log message.
 		Logger logger.Logger
@@ -286,10 +261,13 @@ type (
 		// EnableLeaseStealing turns on lease stealing
 		EnableLeaseStealing bool
 
-		// LeaseStealingIntervalMillis The number of milliseconds between rebalance tasks
+		// LeaseStealingIntervalMillis is how long before the lease of a shard expires this worker stops trying to
+		// take it if another worker has claimed it. That only spares attempts the checkpointer would refuse: it
+		// doesn't set how often shards are rebalanced, which happens after every shard sync.
 		LeaseStealingIntervalMillis int
 
-		// LeaseStealingClaimTimeoutMillis The number of milliseconds to wait before another worker can aquire a claimed shard
+		// LeaseStealingClaimTimeoutMillis The number of milliseconds after the lease of a claimed shard expired
+		// before a worker other than the claimer can acquire it
 		LeaseStealingClaimTimeoutMillis int
 
 		// LeaseAcquisitionIntervalMillis The number of milliseconds (with [-50%, +50%] jitter) to wait
@@ -299,7 +277,8 @@ type (
 		// lease another worker raced for, a stolen or child shard).
 		LeaseAcquisitionIntervalMillis int
 
-		// LeaseSyncingTimeInterval The number of milliseconds to wait before syncing with lease table (dynamoDB)
+		// LeaseSyncingTimeIntervalMillis The number of milliseconds to wait before syncing with the lease table
+		// (DynamoDB or Redis)
 		LeaseSyncingTimeIntervalMillis int
 
 		// MaxRetryCount The maximum number of retries in case of error
@@ -318,6 +297,11 @@ var positionMap = map[InitialPositionInStream]*string{
 func InitalPositionInStreamToShardIteratorType(pos InitialPositionInStream) *string {
 	return positionMap[pos]
 }
+
+// streamARNPattern matches the ARN of a stream in any partition (aws, aws-cn,
+// aws-us-gov, ...) and captures its region and the name of the stream. The ARN
+// of a consumer, which starts with that of its stream, doesn't match.
+var streamARNPattern = regexp.MustCompile(`^arn:aws(?:-[a-z]+)*:kinesis:([a-z0-9-]+):[0-9]{12}:stream/([a-zA-Z0-9_.-]{1,128})$`)
 
 func empty(s string) bool {
 	return len(strings.TrimSpace(s)) == 0

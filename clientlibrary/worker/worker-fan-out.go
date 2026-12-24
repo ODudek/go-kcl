@@ -62,18 +62,23 @@ func (w *Worker) fetchConsumerARN() (string, error) {
 	log := w.kclConfig.Logger
 	log.Debugf("Fetching stream consumer ARN")
 
-	streamDescription, err := w.kc.DescribeStream(context.TODO(), &kinesis.DescribeStreamInput{
-		StreamName: &w.kclConfig.StreamName,
-	})
-
-	if err != nil {
-		log.Errorf("Could not describe stream: %v", err)
-		return "", err
+	streamName, streamARN := streamIdentifier(w.kclConfig, w.kclConfig.StreamName)
+	if streamARN == nil {
+		// DescribeStreamSummary would do, but it needs an IAM permission of its
+		// own, which the policies of existing applications may not grant.
+		streamDescription, err := w.kc.DescribeStream(context.TODO(), &kinesis.DescribeStreamInput{
+			StreamName: streamName,
+		})
+		if err != nil {
+			log.Errorf("Could not describe stream: %v", err)
+			return "", err
+		}
+		streamARN = streamDescription.StreamDescription.StreamARN
 	}
 
 	streamConsumerDescription, err := w.kc.DescribeStreamConsumer(context.TODO(), &kinesis.DescribeStreamConsumerInput{
 		ConsumerName: &w.kclConfig.EnhancedFanOutConsumerName,
-		StreamARN:    streamDescription.StreamDescription.StreamARN,
+		StreamARN:    streamARN,
 	})
 
 	if err == nil {
@@ -90,7 +95,7 @@ func (w *Worker) fetchConsumerARN() (string, error) {
 		log.Infof("Enhanced fan-out consumer not found, registering new consumer with name: %s", w.kclConfig.EnhancedFanOutConsumerName)
 		out, err := w.kc.RegisterStreamConsumer(context.TODO(), &kinesis.RegisterStreamConsumerInput{
 			ConsumerName: &w.kclConfig.EnhancedFanOutConsumerName,
-			StreamARN:    streamDescription.StreamDescription.StreamARN,
+			StreamARN:    streamARN,
 		})
 		var inUseErr *types.ResourceInUseException
 		if errors.As(err, &inUseErr) {

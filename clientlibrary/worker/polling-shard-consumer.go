@@ -81,8 +81,8 @@ func (sc *PollingShardConsumer) getShardIterator(ctx context.Context) (*string, 
 		ShardIteratorType:      startPosition.Type,
 		StartingSequenceNumber: startPosition.SequenceNumber,
 		Timestamp:              startPosition.Timestamp,
-		StreamName:             &sc.streamName,
 	}
+	shardIterArgs.StreamName, shardIterArgs.StreamARN = streamIdentifier(sc.kclConfig, sc.streamName)
 
 	iterResp, err := sc.kc.GetShardIterator(ctx, shardIterArgs)
 	if err != nil {
@@ -164,6 +164,9 @@ func (sc *PollingShardConsumer) getRecords() error {
 		maxRecords = config.DefaultMaxRecords
 	}
 	limit := int32(min(maxRecords, config.MaxMaxRecords))
+	// GetRecords takes the ARN of the stream but not its name: the iterator
+	// tells which stream it is.
+	_, streamARN := streamIdentifier(sc.kclConfig, sc.streamName)
 	// wait sleeps for d, or until reads is cancelled.
 	wait := func(d time.Duration) {
 		if d <= 0 {
@@ -201,6 +204,7 @@ func (sc *PollingShardConsumer) getRecords() error {
 		getRecordsArgs := &kinesis.GetRecordsInput{
 			Limit:         aws.Int32(limit),
 			ShardIterator: shardIterator,
+			StreamARN:     streamARN,
 		}
 		getResp, coolDownPeriod, err := sc.callGetRecordsAPI(reads, getRecordsArgs)
 		if err != nil && reads.Err() != nil {

@@ -55,41 +55,67 @@ func NewKinesisClientLibConfigWithCredentials(applicationName, streamName, regio
 
 	// populate the KCL configuration with default values
 	return &KinesisClientLibConfiguration{
-		ApplicationName:                                  applicationName,
-		KinesisCredentials:                               kinesisCreds,
-		DynamoDBCredentials:                              dynamodbCreds,
-		TableName:                                        applicationName,
-		EnhancedFanOutConsumerName:                       applicationName,
-		StreamName:                                       streamName,
-		RegionName:                                       regionName,
-		WorkerID:                                         workerID,
-		InitialPositionInStream:                          DefaultInitialPositionInStream,
-		InitialPositionInStreamExtended:                  *newInitialPosition(DefaultInitialPositionInStream),
-		FailoverTimeMillis:                               DefaultFailoverTimeMillis,
-		LeaseRefreshPeriodMillis:                         DefaultLeaseRefreshPeriodMillis,
-		MaxRecords:                                       DefaultMaxRecords,
-		IdleTimeBetweenReadsInMillis:                     DefaultIdleTimeBetweenReadsMillis,
-		CallProcessRecordsEvenForEmptyRecordList:         DefaultDontCallProcessRecordsForEmptyRecordList,
-		ParentShardPollIntervalMillis:                    DefaultParentShardPollIntervalMillis,
-		ShardSyncIntervalMillis:                          DefaultShardSyncIntervalMillis,
-		CleanupTerminatedShardsBeforeExpiry:              DefaultCleanupLeasesUponShardsCompletion,
-		TaskBackoffTimeMillis:                            DefaultTaskBackoffTimeMillis,
-		ValidateSequenceNumberBeforeCheckpointing:        DefaultValidateSequenceNumberBeforeCheckpointing,
-		ShutdownGraceMillis:                              DefaultShutdownGraceMillis,
-		MaxLeasesForWorker:                               DefaultMaxLeasesForWorker,
-		MaxLeasesToStealAtOneTime:                        DefaultMaxLeasesToStealAtOneTime,
-		InitialLeaseTableReadCapacity:                    DefaultInitialLeaseTableReadCapacity,
-		InitialLeaseTableWriteCapacity:                   DefaultInitialLeaseTableWriteCapacity,
-		SkipShardSyncAtWorkerInitializationIfLeasesExist: DefaultSkipShardSyncAtStartupIfLeasesExist,
-		EnableLeaseStealing:                              DefaultEnableLeaseStealing,
-		LeaseStealingIntervalMillis:                      DefaultLeaseStealingIntervalMillis,
-		LeaseStealingClaimTimeoutMillis:                  DefaultLeaseStealingClaimTimeoutMillis,
-		LeaseAcquisitionIntervalMillis:                   DefaultLeaseAcquisitionIntervalMillis,
-		LeaseSyncingTimeIntervalMillis:                   DefaultLeaseSyncingIntervalMillis,
-		LeaseRefreshWaitTime:                             DefaultLeaseRefreshWaitTime,
-		MaxRetryCount:                                    DefaultMaxRetryCount,
-		Logger:                                           logger.GetDefaultLogger(),
+		ApplicationName:                          applicationName,
+		KinesisCredentials:                       kinesisCreds,
+		DynamoDBCredentials:                      dynamodbCreds,
+		TableName:                                applicationName,
+		EnhancedFanOutConsumerName:               applicationName,
+		StreamName:                               streamName,
+		RegionName:                               regionName,
+		WorkerID:                                 workerID,
+		InitialPositionInStream:                  DefaultInitialPositionInStream,
+		InitialPositionInStreamExtended:          *newInitialPosition(DefaultInitialPositionInStream),
+		FailoverTimeMillis:                       DefaultFailoverTimeMillis,
+		LeaseRefreshPeriodMillis:                 DefaultLeaseRefreshPeriodMillis,
+		MaxRecords:                               DefaultMaxRecords,
+		IdleTimeBetweenReadsInMillis:             DefaultIdleTimeBetweenReadsMillis,
+		CallProcessRecordsEvenForEmptyRecordList: DefaultDontCallProcessRecordsForEmptyRecordList,
+		ParentShardPollIntervalMillis:            DefaultParentShardPollIntervalMillis,
+		ShardSyncIntervalMillis:                  DefaultShardSyncIntervalMillis,
+		ShutdownGraceMillis:                      DefaultShutdownGraceMillis,
+		MaxLeasesForWorker:                       DefaultMaxLeasesForWorker,
+		MaxLeasesToStealAtOneTime:                DefaultMaxLeasesToStealAtOneTime,
+		InitialLeaseTableReadCapacity:            DefaultInitialLeaseTableReadCapacity,
+		InitialLeaseTableWriteCapacity:           DefaultInitialLeaseTableWriteCapacity,
+		EnableLeaseStealing:                      DefaultEnableLeaseStealing,
+		LeaseStealingIntervalMillis:              DefaultLeaseStealingIntervalMillis,
+		LeaseStealingClaimTimeoutMillis:          DefaultLeaseStealingClaimTimeoutMillis,
+		LeaseAcquisitionIntervalMillis:           DefaultLeaseAcquisitionIntervalMillis,
+		LeaseSyncingTimeIntervalMillis:           DefaultLeaseSyncingIntervalMillis,
+		LeaseRefreshWaitTime:                     DefaultLeaseRefreshWaitTime,
+		MaxRetryCount:                            DefaultMaxRetryCount,
+		Logger:                                   logger.GetDefaultLogger(),
 	}
+}
+
+// WithStreamARN identifies the stream by its ARN (arn:aws:kinesis:<region>:<account>:stream/<name>) instead of
+// by its name in the requests to Kinesis, which consuming a stream of another AWS account requires. The lease
+// table stays in the account of the DynamoDB client.
+//
+// The ARN must name the stream and the region the configuration was created with, or this panics, as it does
+// for a malformed ARN: a request goes to the region of its client whatever the ARN says, and a stream name that
+// isn't the one consumed would mislabel the metrics.
+//
+// With an ARN the AWS SDK sends the requests to an endpoint of the stream's account, such as
+// <account>.data-kinesis.<region>.amazonaws.com, which matters where outgoing traffic is restricted. It still
+// lists the later pages of shards through the general endpoint of the region. WithKinesisEndpoint overrides both.
+//
+// With enhanced fan-out, also set WithEnhancedFanOutConsumerARN to consume a stream of another account: Kinesis
+// neither registers a consumer nor finds it by its name across accounts.
+func (c *KinesisClientLibConfiguration) WithStreamARN(streamARN string) *KinesisClientLibConfiguration {
+	checkIsValueNotEmpty("StreamARN", streamARN)
+	match := streamARNPattern.FindStringSubmatch(streamARN)
+	if match == nil {
+		log.Panicf("StreamARN must be arn:<partition>:kinesis:<region>:<account>:stream/<name>, actual: %v", streamARN)
+	}
+	if region := match[1]; region != c.RegionName {
+		log.Panicf("StreamARN must be in the configured region %v, actual: %v", c.RegionName, streamARN)
+	}
+	if name := match[2]; name != c.StreamName {
+		log.Panicf("StreamARN must name the configured stream %v, actual: %v", c.StreamName, streamARN)
+	}
+	c.StreamARN = streamARN
+	return c
 }
 
 // WithKinesisEndpoint is used to provide an alternative Kinesis endpoint
@@ -104,7 +130,7 @@ func (c *KinesisClientLibConfiguration) WithDynamoDBEndpoint(dynamoDBEndpoint st
 	return c
 }
 
-// WithTableName sets an alternative DynamoDB/Redis table name for lease management.
+// WithTableName sets an alternative name for the lease table: a DynamoDB table, or part of the key names in Redis.
 // Defaults to ApplicationName.
 func (c *KinesisClientLibConfiguration) WithTableName(tableName string) *KinesisClientLibConfiguration {
 	c.TableName = tableName
@@ -134,15 +160,17 @@ func (c *KinesisClientLibConfiguration) WithFailoverTimeMillis(failoverTimeMilli
 	return c
 }
 
-// WithLeaseRefreshPeriodMillis sets the period before lease expiry during which the owner
-// will attempt to renew the lease. Default: 5000.
+// WithLeaseRefreshPeriodMillis sets how long before the end of its lease an enhanced fan-out consumer renews
+// it. Polling consumers use WithLeaseRefreshWaitTime instead. Default: 5000.
 func (c *KinesisClientLibConfiguration) WithLeaseRefreshPeriodMillis(leaseRefreshPeriodMillis int) *KinesisClientLibConfiguration {
 	checkIsValuePositive("LeaseRefreshPeriodMillis", leaseRefreshPeriodMillis)
 	c.LeaseRefreshPeriodMillis = leaseRefreshPeriodMillis
 	return c
 }
 
-// WithLeaseRefreshWaitTime sets the wait period in milliseconds before an async lease renewal. Default: 2500.
+// WithLeaseRefreshWaitTime sets the time in milliseconds between the lease renewals of a polling consumer. An
+// enhanced fan-out consumer waits this long before it retries a failed renewal and, with lease stealing, at most
+// this long between renewals. Default: 2500.
 func (c *KinesisClientLibConfiguration) WithLeaseRefreshWaitTime(leaseRefreshWaitTime int) *KinesisClientLibConfiguration {
 	checkIsValuePositive("LeaseRefreshWaitTime", leaseRefreshWaitTime)
 	c.LeaseRefreshWaitTime = leaseRefreshWaitTime
@@ -194,16 +222,9 @@ func (c *KinesisClientLibConfiguration) WithIdleTimeBetweenReadsInMillis(idleTim
 }
 
 // WithCallProcessRecordsEvenForEmptyRecordList controls whether ProcessRecords is called
-// even when GetRecords returns no records. Default: false.
+// even when Kinesis returns no records. Default: false.
 func (c *KinesisClientLibConfiguration) WithCallProcessRecordsEvenForEmptyRecordList(callProcessRecordsEvenForEmptyRecordList bool) *KinesisClientLibConfiguration {
 	c.CallProcessRecordsEvenForEmptyRecordList = callProcessRecordsEvenForEmptyRecordList
-	return c
-}
-
-// WithTaskBackoffTimeMillis sets the backoff time in milliseconds when tasks encounter errors. Default: 500.
-func (c *KinesisClientLibConfiguration) WithTaskBackoffTimeMillis(taskBackoffTimeMillis int) *KinesisClientLibConfiguration {
-	checkIsValuePositive("TaskBackoffTimeMillis", taskBackoffTimeMillis)
-	c.TaskBackoffTimeMillis = taskBackoffTimeMillis
 	return c
 }
 
@@ -249,7 +270,8 @@ func (c *KinesisClientLibConfiguration) WithEnhancedFanOutConsumerName(consumerN
 	return c
 }
 
-// WithEnhancedFanOutConsumerARN enables enhanced fan-out consumer with the specified consumer ARN
+// WithEnhancedFanOutConsumerARN enables enhanced fan-out consumer with the specified consumer ARN. The consumer
+// must have been registered already. This is the way to use a consumer of a stream in another AWS account.
 // For more info see: https://docs.aws.amazon.com/streams/latest/dev/enhanced-consumers.html
 // Note: You can register up to twenty consumers per stream to use enhanced fan-out.
 func (c *KinesisClientLibConfiguration) WithEnhancedFanOutConsumerARN(consumerARN string) *KinesisClientLibConfiguration {
@@ -265,7 +287,9 @@ func (c *KinesisClientLibConfiguration) WithLeaseStealing(enableLeaseStealing bo
 	return c
 }
 
-// WithLeaseStealingIntervalMillis sets the interval between lease stealing (rebalancing) attempts. Default: 5000.
+// WithLeaseStealingIntervalMillis sets how long before the lease of a shard expires this worker stops trying to
+// take it if another worker has claimed it. It doesn't set how often shards are rebalanced, which happens after
+// every shard sync. Default: 5000.
 func (c *KinesisClientLibConfiguration) WithLeaseStealingIntervalMillis(leaseStealingIntervalMillis int) *KinesisClientLibConfiguration {
 	c.LeaseStealingIntervalMillis = leaseStealingIntervalMillis
 	return c
@@ -279,7 +303,8 @@ func (c *KinesisClientLibConfiguration) WithLeaseAcquisitionIntervalMillis(lease
 	return c
 }
 
-// WithLeaseSyncingIntervalMillis sets the interval before syncing with the lease table. Default: 60000.
+// WithLeaseSyncingIntervalMillis sets the interval before syncing with the lease table (DynamoDB or Redis).
+// Default: 60000.
 func (c *KinesisClientLibConfiguration) WithLeaseSyncingIntervalMillis(leaseSyncingIntervalMillis int) *KinesisClientLibConfiguration {
 	c.LeaseSyncingTimeIntervalMillis = leaseSyncingIntervalMillis
 	return c
