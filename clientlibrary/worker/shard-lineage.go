@@ -45,6 +45,10 @@ type lineage struct {
 	// delisted remembers whether a parent that has left the stream has a row
 	// in the lease table, so it is read at most once per refresh.
 	delisted map[string]answer
+	// started remembers the answers of descendantHasRow, and children, built
+	// when it is first needed, the shards each shard was split or merged into.
+	started  map[string]answer
+	children map[string][]*par.ShardStatus
 }
 
 func (w *Worker) newLineage() *lineage {
@@ -56,6 +60,7 @@ func (w *Worker) newLineage() *lineage {
 		unreadable:   map[string]bool{},
 		descends:     map[string]answer{},
 		delisted:     map[string]answer{},
+		started:      map[string]answer{},
 	}
 }
 
@@ -175,29 +180,86 @@ func (l *lineage) startsAtTrimHorizon(shard *par.ShardStatus) bool {
 	return l.startDependsOnLineage(shard) && l.descendsFromConsumed(shard) == yes
 }
 
-// consumable reports whether the application should read the shard at all. A
-// closed shard is history from before a LATEST application started unless the
-// application has leased it, this worker has seen it open, or the application
-// was reading its ancestors. Such history is never leased and nothing waits
-// for it. Otherwise a new LATEST application on a stream that was resharded
-// earlier would lease the closed parents, and then read their children from the
-// beginning.
+// descendantHasRow reports whether this application has leased a descendant of
+// the shard.
+func (l *lineage) descendantHasRow(id string) answer {
+	if known, ok := l.started[id]; ok {
+		return known
+	}
+	if l.children == nil {
+		l.children = map[string][]*par.ShardStatus{}
+		for _, shard := range l.shards {
+			for _, parentID := range parentIDs(shard) {
+				l.children[parentID] = append(l.children[parentID], shard)
+			}
+		}
+	}
+	// See descendsFromConsumed.
+	l.started[id] = no
+
+	result := no
+	for _, child := range l.children[id] {
+		childStarted := yes
+		if !hasRow(child) {
+			childStarted = l.descendantHasRow(child.ID)
+			if childStarted == no && l.unreadable[child.ID] {
+				childStarted = unknown
+			}
+		}
+		if childStarted == yes {
+			result = yes
+			break
+		}
+		if childStarted == unknown {
+			result = unknown
+		}
+	}
+	l.started[id] = result
+	return result
+}
+
+// isHistory reports whether the shard was closed before the application
+// started reading there. Such a shard is never leased and nothing waits for it.
 //
-// A shard whose lineage can't be read counts as consumable, so its children
-// wait for it.
+// The application hasn't leased it, nor any of its ancestors, and this worker
+// hasn't seen it open. With LATEST that is enough: otherwise a new application
+// on a stream that was resharded earlier would lease the closed parents, and
+// then read their children from the beginning. With any other position it is
+// history if a descendant was leased. Parents are leased first, so the
+// application must have started at that descendant, with LATEST, and changing
+// the position later must not make it go back.
+func (l *lineage) isHistory(shard *par.ShardStatus) answer {
+	if hasRow(shard) || shard.EndingSequenceNumber == "" { // as listed when this worker found it
+		return no
+	}
+	result := yes
+	if l.kclConfig.InitialPositionInStream != config.LATEST {
+		if result = l.descendantHasRow(shard.ID); result == no {
+			return no
+		}
+	}
+	switch l.descendsFromConsumed(shard) {
+	case yes:
+		return no
+	case unknown:
+		return unknown
+	default:
+		return result
+	}
+}
+
+// consumable reports whether the application should read the shard at all. A
+// shard that may be history counts as consumable, so its children wait for it.
 func (l *lineage) consumable(shard *par.ShardStatus) bool {
-	return hasRow(shard) ||
-		l.kclConfig.InitialPositionInStream != config.LATEST ||
-		shard.EndingSequenceNumber == "" || // as listed when this worker found it
-		l.descendsFromConsumed(shard) != no
+	return l.isHistory(shard) != yes
 }
 
 // blocked reports whether the shard must wait for a parent: reading it now would
 // deliver its records before older ones with the same partition key. A parent
 // that has left the stream can't be read any more, so nothing waits for it,
 // whatever its last checkpoint. A parent whose lease can't be read may be
-// unfinished, so it is waited for, and so is a parent's row that must be read
-// to know where this shard starts.
+// unfinished, so it is waited for, and so is a row that must be read to know
+// where this shard starts or whether it is to be read at all.
 func (l *lineage) blocked(shard *par.ShardStatus) bool {
 	for _, id := range parentIDs(shard) {
 		parent, listed := l.shards[id]
@@ -208,7 +270,7 @@ func (l *lineage) blocked(shard *par.ShardStatus) bool {
 			return true
 		}
 	}
-	return l.startDependsOnLineage(shard) && l.descendsFromConsumed(shard) == unknown
+	return l.isHistory(shard) == unknown || l.startDependsOnLineage(shard) && l.descendsFromConsumed(shard) == unknown
 }
 
 // finished reports whether the shard has been processed to its end, as stored

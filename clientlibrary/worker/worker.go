@@ -470,6 +470,19 @@ func (w *Worker) refreshShards() {
 			// memory, which a consumer may have left behind when it failed to
 			// store it. A SHARD_END kept that way would hide the shard from
 			// acquireLeases for good and release its children too early.
+			if shard.GetCheckpoint() == chk.ShardEnd {
+				row, err := fetchRow(w.checkpointer, shard.ID)
+				if err != nil {
+					w.kclConfig.Logger.Warnf("Couldn't fetch the lease of shard %s: %+v", shard.ID, err)
+					w.lineage.unreadable[shard.ID] = true
+					continue
+				}
+				if !hasRow(row) {
+					// Another worker saw the finished shard leave the stream
+					// first, and removed its row. Don't start it again.
+					continue
+				}
+			}
 			shard.SetCheckpoint("")
 		default:
 			w.kclConfig.Logger.Warnf("Couldn't fetch checkpoint: %+v", err)

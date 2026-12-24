@@ -210,6 +210,31 @@ func TestAcquireLeases_ParentGate(t *testing.T) {
 			shards: []*par.ShardStatus{closed("p"), open("a", "p")},
 			want:   map[string]types.ShardIteratorType{"a": atTimestamp},
 		},
+		// It started at LATEST after the splits, so p and a have no row.
+		"TRIM_HORIZON set later doesn't go back to the history of a LATEST application": {
+			position: config.TRIM_HORIZON, table: rows{"c": expired("7"), "d": held("8")},
+			shards: []*par.ShardStatus{closed("p"), closed("a", "p"), open("c", "a"), open("d", "a")},
+			want:   map[string]types.ShardIteratorType{"c": afterNumber},
+		},
+		"AT_TIMESTAMP set later doesn't either": {
+			position: config.AT_TIMESTAMP, table: rows{"c": expired("7")},
+			shards: []*par.ShardStatus{closed("p"), closed("a", "p"), open("c", "a")},
+			want:   map[string]types.ShardIteratorType{"c": afterNumber},
+		},
+		// Version 0.9.0 could lease c before a. The application has read p, so
+		// a is a gap and not history.
+		"closed shard between two that were read is still to be read": {
+			position: config.TRIM_HORIZON, table: rows{"p": expired(chk.ShardEnd), "c": expired("7")},
+			shards:  []*par.ShardStatus{closed("p"), closed("a", "p"), open("c", "a")},
+			want:    map[string]types.ShardIteratorType{"a": trimHorizon},
+			blocked: true,
+		},
+		// c's row would show that a is history. Leasing a would make it not so.
+		"unreadable child decides whether its parent is history": {
+			position: config.TRIM_HORIZON, table: rows{"c": expired("7")}, unreadable: []string{"c"},
+			shards:  []*par.ShardStatus{closed("a"), open("c", "a")},
+			blocked: true,
+		},
 		"trimmed parent with an unfinished checkpoint": {
 			position: config.LATEST, table: rows{"p": expired("5")},
 			shards: []*par.ShardStatus{open("a", "p")},
@@ -338,6 +363,20 @@ func TestAcquireLeases_UnstoredShardEndWithoutAStoredCheckpointIsDropped(t *test
 
 	assert.Equal(t, []string{"p"}, idsOf(w.acquireLeases()))
 	assert.True(t, w.hasBlockedShards())
+}
+
+// Another worker's sync noticed first that the finished p has left the stream,
+// and removed its row, while this worker still lists it.
+func TestAcquireLeases_FinishedShardWhoseRowWasRemovedIsNotLeasedAgain(t *testing.T) {
+	for _, position := range []config.InitialPositionInStream{config.LATEST, config.TRIM_HORIZON} {
+		w, cp := newLineageWorker(position, rows{"p": expired(chk.ShardEnd), "a": held("7")}, closed("p"), open("a", "p"))
+		require.Empty(t, w.acquireLeases())
+		require.NoError(t, cp.RemoveLeaseInfo("p"))
+
+		assert.Empty(t, w.acquireLeases())
+		assert.Empty(t, cp.leased)
+		assert.False(t, w.hasBlockedShards())
+	}
 }
 
 // eventLoop must find the shard no longer consumed when it is woken, and is

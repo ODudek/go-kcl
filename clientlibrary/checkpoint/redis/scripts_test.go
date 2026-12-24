@@ -70,6 +70,18 @@ func TestGetLeaseScript_AcquisitionKeepsTheStoredCheckpoint(t *testing.T) {
 	assert.Empty(t, row["ClaimRequest"], "the claim is completed")
 }
 
+// After a long downtime every lease is older than the claim timeout. A worker
+// that read this one before another worker took it must not take it over.
+func TestGetLeaseScript_LeavesALiveLeaseAloneWhateverTheCallersView(t *testing.T) {
+	cp, _ := newMiniredisCheckpointer(t)
+	storeShard(t, cp, "s1", "AssignedTo", "worker-1", "LeaseTimeout", time.Now().Add(5*time.Second).UTC().Format(time.RFC3339Nano))
+	shard := newShard("s1")
+	shard.SetLeaseTimeout(time.Now().Add(-3 * time.Minute).UTC())
+
+	assert.ErrorAs(t, cp.GetLease(shard, "worker-2"), &chk.ErrLeaseNotAcquired{})
+	assert.Equal(t, "worker-1", stored(t, cp, "s1")["AssignedTo"])
+}
+
 func TestGetLeaseScript_AcquisitionWritesTheCheckpointWhenNoneIsStored(t *testing.T) {
 	cp, _ := newMiniredisCheckpointer(t)
 	storeShard(t, cp, "s1")
