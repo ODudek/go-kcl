@@ -73,6 +73,21 @@ type Worker struct {
 	// its lease.
 	consumersMu sync.Mutex
 	consumers   map[string]bool
+	// endedShards holds the shards whose consumer has woken eventLoop through
+	// shardEnded. Guarded by consumersMu.
+	endedShards map[string]bool
+	// shardEnded wakes eventLoop when a consumer has processed its shard to the
+	// end, so the child shards are leased at once. It has room for one signal:
+	// one iteration covers every shard that ended before it.
+	shardEnded chan struct{}
+
+	// lineage is what the last refresh in acquireLeases learned about the
+	// shards' ancestors. Only eventLoop uses it.
+	lineage *lineage
+	// delistedShards holds the shards that have left the stream and whose row
+	// in the lease table is still to be removed (see removeDelistedShards).
+	// Only eventLoop uses it.
+	delistedShards map[string]bool
 }
 
 var (
@@ -200,6 +215,10 @@ func (w *Worker) initialize() error {
 
 	w.shardStatus = make(map[string]*par.ShardStatus)
 	w.consumers = make(map[string]bool)
+	w.endedShards = make(map[string]bool)
+	w.shardEnded = make(chan struct{}, 1)
+	w.delistedShards = make(map[string]bool)
+	w.lineage = nil
 
 	stopChan := make(chan struct{})
 	w.stop = &stopChan
@@ -211,15 +230,17 @@ func (w *Worker) initialize() error {
 	return nil
 }
 
-// newShardConsumer creates shard consumer for the specified shard
-func (w *Worker) newShardConsumer(shard *par.ShardStatus) shardConsumer {
+// newShardConsumer creates shard consumer for the specified shard.
+// startAtTrimHorizon is explained in commonShardConsumer.
+func (w *Worker) newShardConsumer(shard *par.ShardStatus, startAtTrimHorizon bool) shardConsumer {
 	common := commonShardConsumer{
-		shard:           shard,
-		kc:              w.kc,
-		checkpointer:    w.checkpointer,
-		recordProcessor: w.processorFactory.CreateProcessor(),
-		kclConfig:       w.kclConfig,
-		mService:        w.mService,
+		shard:              shard,
+		kc:                 w.kc,
+		checkpointer:       w.checkpointer,
+		recordProcessor:    w.processorFactory.CreateProcessor(),
+		kclConfig:          w.kclConfig,
+		mService:           w.mService,
+		startAtTrimHorizon: startAtTrimHorizon,
 	}
 	if w.kclConfig.EnableEnhancedFanOutConsumer {
 		w.kclConfig.Logger.Infof("Start enhanced fan-out shard consumer for shard: %v", shard.ID)
@@ -245,9 +266,12 @@ func (w *Worker) eventLoop() {
 	log := w.kclConfig.Logger
 
 	var foundShards int
-	first, acquired := true, false
+	first, acquired, blocked := true, false, false
+	// shardEnded is set from the moment a consumer reports the end of its shard
+	// until the shards have been synced.
+	shardEnded := false
 	for {
-		shardSyncSleep := nextLoopDelayMillis(w.kclConfig, first, acquired)
+		shardSyncSleep := nextLoopDelayMillis(w.kclConfig, first, acquired, blocked)
 		first = false
 
 		select {
@@ -256,16 +280,30 @@ func (w *Worker) eventLoop() {
 			return
 		case <-time.After(time.Duration(shardSyncSleep) * time.Millisecond):
 			log.Debugf("Waited %d ms to sync shards...", shardSyncSleep)
+		case <-w.shardEnded:
+			log.Debugf("A shard was processed to its end, syncing shards now")
+			shardEnded = true
+			// The delay above may be a full ShardSyncIntervalMillis; a failed
+			// sync is retried sooner, since child shards are waiting.
+			shardSyncSleep = nextLoopDelayMillis(w.kclConfig, false, true, blocked)
+			select {
+			case <-*w.stop:
+				log.Infof("Shutting down...")
+				return
+			default:
+			}
 		}
 
 		var ok bool
 		foundShards, ok = w.syncShards(foundShards, shardSyncSleep)
 		if !ok {
-			// Keep the short delay while a claim is pending, so a failed shard
-			// sync doesn't push the claimed shard back a full ShardSyncInterval.
-			acquired = w.wantsQuickLoop(false)
+			// Keep the short delay while a claim is pending or a shard has just
+			// ended, so a failed shard sync doesn't push the claimed shard or
+			// the child shards back a full ShardSyncInterval.
+			acquired = w.wantsQuickLoop(shardEnded)
 			continue
 		}
+		shardEnded = false
 
 		tookLease := false
 		for _, shard := range w.acquireLeases() {
@@ -280,6 +318,7 @@ func (w *Worker) eventLoop() {
 			}
 		}
 		acquired = w.wantsQuickLoop(tookLease)
+		blocked = w.hasBlockedShards()
 	}
 }
 
@@ -296,14 +335,43 @@ func (w *Worker) wantsQuickLoop(tookLease bool) bool {
 // so the next eventLoop iteration leases it again if the consumer stopped.
 func (w *Worker) startConsumer(shard *par.ShardStatus) {
 	w.setConsuming(shard.ID, true)
+	startAtTrimHorizon := w.currentLineage().startsAtTrimHorizon(shard)
 	w.waitGroup.Add(1)
 	go func() {
 		defer w.waitGroup.Done()
-		defer w.setConsuming(shard.ID, false)
-		if err := w.newShardConsumer(shard).getRecords(); err != nil {
+		defer w.consumerExited(shard)
+		if err := w.newShardConsumer(shard, startAtTrimHorizon).getRecords(); err != nil {
 			w.kclConfig.Logger.Errorf("Error in getRecords: %+v", err)
 		}
 	}()
+}
+
+// consumerExited marks the shard as no longer consumed and, if it was processed
+// to its end, wakes eventLoop to lease the child shards. The order matters:
+// eventLoop reads the stored checkpoint of the shards this worker doesn't
+// consume, and children wait until that one says SHARD_END.
+//
+// Each shard wakes eventLoop only once. Storing SHARD_END can fail; the shard
+// is then leased and read again, and if that kept failing, waking eventLoop
+// every time would make it spin.
+func (w *Worker) consumerExited(shard *par.ShardStatus) {
+	w.setConsuming(shard.ID, false)
+	if shard.GetCheckpoint() != chk.ShardEnd {
+		return
+	}
+
+	w.consumersMu.Lock()
+	again := w.endedShards[shard.ID]
+	w.endedShards[shard.ID] = true
+	w.consumersMu.Unlock()
+	if again {
+		return
+	}
+
+	select {
+	case w.shardEnded <- struct{}{}:
+	default: // a wake-up is already pending
+	}
 }
 
 func (w *Worker) setConsuming(shardID string, consuming bool) {
@@ -333,22 +401,16 @@ func (w *Worker) isConsuming(shardID string) bool {
 // A shard this worker does not consume is leased even when its owner is this
 // worker: that lease was left behind by a consumer that exited and failed to
 // release it, and GetLease renews it like any lease of this worker's own.
+//
+// A child shard is left alone until its parents have been processed to the end
+// (see lineage). Waiting here, before leasing it, means that no lease is held
+// meanwhile, and that a worker at MaxLeasesForWorker can't be stuck holding a
+// child whose parent nobody can lease.
 func (w *Worker) acquireLeases() []*par.ShardStatus {
 	log := w.kclConfig.Logger
 
-	// Refresh the view of every shard this worker does not consume first, so
-	// the share counts the workers that hold leases right now.
-	unreadable := map[string]bool{}
-	for _, shard := range w.shardStatus {
-		if w.isConsuming(shard.ID) {
-			continue
-		}
-		// checkpoint may not exist yet is not an error condition.
-		if err := w.checkpointer.FetchCheckpoint(shard); err != nil && err != chk.ErrSequenceIDNotFound {
-			log.Warnf("Couldn't fetch checkpoint: %+v", err)
-			unreadable[shard.ID] = true
-		}
-	}
+	w.refreshShards()
+	lineage := w.currentLineage()
 
 	held, target := w.leaseShare()
 	var acquired []*par.ShardStatus
@@ -357,7 +419,11 @@ func (w *Worker) acquireLeases() []*par.ShardStatus {
 			break
 		}
 		// already consumed, unreadable, or closed and fully processed
-		if w.isConsuming(shard.ID) || unreadable[shard.ID] || shard.GetCheckpoint() == chk.ShardEnd {
+		if w.isConsuming(shard.ID) || lineage.unreadable[shard.ID] || shard.GetCheckpoint() == chk.ShardEnd {
+			continue
+		}
+		if !lineage.leasable(shard) {
+			log.Debugf("Not leasing shard %s: it waits for a parent shard, or was closed before this application started", shard.ID)
 			continue
 		}
 
@@ -397,6 +463,32 @@ func (w *Worker) acquireLeases() []*par.ShardStatus {
 	return acquired
 }
 
+// refreshShards reads the leases of every shard this worker does not consume,
+// so the share counts the workers that hold leases right now, and starts a new
+// lineage from them.
+func (w *Worker) refreshShards() {
+	w.lineage = w.newLineage()
+	for _, shard := range w.shardStatus {
+		if w.isConsuming(shard.ID) {
+			w.lineage.consumed[shard.ID] = true
+			continue
+		}
+		err := w.checkpointer.FetchCheckpoint(shard)
+		switch {
+		case err == nil:
+		case errors.Is(err, chk.ErrSequenceIDNotFound):
+			// Not an error: the shard has no checkpoint yet. Drop the one in
+			// memory, which a consumer may have left behind when it failed to
+			// store it. A SHARD_END kept that way would hide the shard from
+			// acquireLeases for good and release its children too early.
+			shard.SetCheckpoint("")
+		default:
+			w.kclConfig.Logger.Warnf("Couldn't fetch checkpoint: %+v", err)
+			w.lineage.unreadable[shard.ID] = true
+		}
+	}
+}
+
 // activeWorkers returns the open shards each active worker holds, keyed by
 // worker ID, and the number of open shards. A worker is active while it holds
 // an unexpired lease (an unknown timeout counts as unexpired); this worker is
@@ -404,28 +496,64 @@ func (w *Worker) acquireLeases() []*par.ShardStatus {
 // worker's own on a shard it does not consume, and a shard whose lease has
 // expired, belong to nobody: they are free for acquireLeases.
 //
+// A free shard that acquireLeases wouldn't take, because it waits for a parent
+// or was closed before the application started, is not counted as open: it is
+// no load to share yet, and rebalance must not wait for it to be leased. One
+// that is held anyway counts for its holder; older versions of this library
+// lease a child shard first and then wait for its parent.
+//
 // leaseShare and rebalance both count workers through this, so the claiming
 // side and the acquiring side agree on how many workers there are.
 func (w *Worker) activeWorkers() (workers map[string][]*par.ShardStatus, open int) {
 	now := time.Now()
+	lineage := w.currentLineage()
 	workers = map[string][]*par.ShardStatus{w.workerID: nil}
 	for _, shard := range w.shardStatus {
 		if shard.GetCheckpoint() == chk.ShardEnd {
 			continue
 		}
+		holder := w.leaseHolder(shard, now)
+		if holder == "" && !lineage.leasable(shard) {
+			continue
+		}
 		open++
-		switch owner := shard.GetLeaseOwner(); {
-		case w.isConsuming(shard.ID):
-			workers[w.workerID] = append(workers[w.workerID], shard)
-		case owner == w.workerID:
-			// left behind by a failed release; acquireLeases leases it again
-		case owner != "":
-			if timeout := shard.GetLeaseTimeout(); timeout.IsZero() || timeout.After(now) {
-				workers[owner] = append(workers[owner], shard)
-			}
+		if holder != "" {
+			workers[holder] = append(workers[holder], shard)
 		}
 	}
 	return workers, open
+}
+
+// leaseHolder returns the worker the shard counts for (see activeWorkers), or
+// "" when it is free.
+func (w *Worker) leaseHolder(shard *par.ShardStatus, now time.Time) string {
+	if w.isConsuming(shard.ID) {
+		return w.workerID
+	}
+	owner := shard.GetLeaseOwner()
+	if owner == w.workerID {
+		// left behind by a failed release; acquireLeases leases it again
+		return ""
+	}
+	if timeout := shard.GetLeaseTimeout(); !timeout.IsZero() && !timeout.After(now) {
+		return ""
+	}
+	return owner
+}
+
+// hasBlockedShards reports whether a free shard is waiting for a parent.
+// eventLoop then comes back after ParentShardPollIntervalMillis, since the
+// parent may be finished by another worker.
+func (w *Worker) hasBlockedShards() bool {
+	now := time.Now()
+	lineage := w.currentLineage()
+	for _, shard := range w.shardStatus {
+		if shard.GetCheckpoint() != chk.ShardEnd && w.leaseHolder(shard, now) == "" &&
+			lineage.consumable(shard) && lineage.blocked(shard) {
+			return true
+		}
+	}
+	return false
 }
 
 // leaseShare returns how many open shards this worker consumes and how many it
@@ -461,17 +589,22 @@ func (w *Worker) livePendingClaims() int {
 // nothing before the first one, so a starting worker leases and reads at once;
 // LeaseAcquisitionIntervalMillis after an iteration that took a lease or left a
 // lease-stealing claim pending, so shards contended, released or handed over
-// meanwhile follow within seconds; ShardSyncIntervalMillis
-// otherwise. Both get [-50%, +50%] jitter: workers that start together then do
-// not call Kinesis ListShards in lockstep and hit the API limit, and on average
-// the period stays the same.
-func nextLoopDelayMillis(cfg *config.KinesisClientLibConfiguration, first, acquired bool) int {
+// meanwhile follow within seconds; ParentShardPollIntervalMillis while a shard
+// is blocked by a parent, which another worker may be about to finish;
+// ShardSyncIntervalMillis otherwise. The shortest one that applies is used. All
+// get [-50%, +50%] jitter: workers that start together then do not call Kinesis
+// ListShards in lockstep and hit the API limit, and on average the period stays
+// the same.
+func nextLoopDelayMillis(cfg *config.KinesisClientLibConfiguration, first, acquired, blocked bool) int {
 	if first {
 		return 0
 	}
 	interval := cfg.ShardSyncIntervalMillis
 	if acquired && cfg.LeaseAcquisitionIntervalMillis > 0 && cfg.LeaseAcquisitionIntervalMillis < interval {
 		interval = cfg.LeaseAcquisitionIntervalMillis
+	}
+	if blocked && cfg.ParentShardPollIntervalMillis > 0 && cfg.ParentShardPollIntervalMillis < interval {
+		interval = cfg.ParentShardPollIntervalMillis
 	}
 	rnd, _ := rand.Int(rand.Reader, big.NewInt(int64(interval)))
 	return interval/2 + int(rnd.Int64())
@@ -543,6 +676,10 @@ func (w *Worker) rebalance() error {
 	// IsClaimRequestExpired), and a shard with an expired lease is free, so
 	// activeWorkers doesn't list it under any worker. A claimer that dies
 	// therefore leaves a free shard behind, which acquireLeases picks up.
+	//
+	// A blocked shard (held by an older version, see activeWorkers) isn't
+	// claimed: this worker wouldn't lease it before its parent is done.
+	lineage := w.currentLineage()
 	remaining := map[string]int{}
 	claimable := map[string][]*par.ShardStatus{}
 	for worker, shards := range workers {
@@ -554,7 +691,9 @@ func (w *Worker) rebalance() error {
 				continue
 			}
 			remaining[worker]++
-			claimable[worker] = append(claimable[worker], shard)
+			if !lineage.blocked(shard) {
+				claimable[worker] = append(claimable[worker], shard)
+			}
 		}
 	}
 
@@ -648,6 +787,7 @@ func (w *Worker) getShardIDs(nextToken string, shardInfo map[string]bool) error 
 			w.shardStatus[*s.ShardId] = &par.ShardStatus{
 				ID:                     *s.ShardId,
 				ParentShardId:          aws.ToString(s.ParentShardId),
+				AdjacentParentShardId:  aws.ToString(s.AdjacentParentShardId),
 				Mux:                    &sync.RWMutex{},
 				StartingSequenceNumber: aws.ToString(s.SequenceNumberRange.StartingSequenceNumber),
 				EndingSequenceNumber:   aws.ToString(s.SequenceNumberRange.EndingSequenceNumber),
@@ -668,7 +808,6 @@ func (w *Worker) getShardIDs(nextToken string, shardInfo map[string]bool) error 
 
 // syncShard to sync the cached shard info with actual shard info from Kinesis
 func (w *Worker) syncShard() error {
-	log := w.kclConfig.Logger
 	shardInfo := make(map[string]bool)
 	err := w.getShardIDs("", shardInfo)
 
@@ -681,13 +820,57 @@ func (w *Worker) syncShard() error {
 		if _, ok := shardInfo[shard.ID]; !ok {
 			// remove the shard from local status cache
 			delete(w.shardStatus, shard.ID)
-			// remove the shard entry in dynamoDB as well
-			// Note: syncShard runs periodically. we don't need to do anything in case of error here.
-			if err := w.checkpointer.RemoveLeaseInfo(shard.ID); err != nil {
-				log.Errorf("Failed to remove shard lease info: %s Error: %+v", shard.ID, err)
-			}
+			w.delistedShards[shard.ID] = true
+			w.consumersMu.Lock()
+			delete(w.endedShards, shard.ID)
+			w.consumersMu.Unlock()
 		}
 	}
+	w.removeDelistedShards()
 
 	return nil
+}
+
+// removeDelistedShards removes the shards that have left the stream from the
+// lease table. The row of a shard with a child that has no checkpoint yet is
+// kept: it is what tells every worker that the child continues a shard this
+// application was reading, and must be read from its beginning rather than from
+// LATEST. Those, and removals that fail, are tried again at the next sync.
+func (w *Worker) removeDelistedShards() {
+	log := w.kclConfig.Logger
+	for id := range w.delistedShards {
+		if _, listed := w.shardStatus[id]; listed {
+			// listed again
+			delete(w.delistedShards, id)
+			continue
+		}
+		if w.hasUnstartedChild(id) {
+			log.Debugf("Keeping the lease info of removed shard %s: a child shard has no checkpoint yet", id)
+			continue
+		}
+		if err := w.checkpointer.RemoveLeaseInfo(id); err != nil {
+			log.Errorf("Failed to remove shard lease info: %s Error: %+v", id, err)
+			continue
+		}
+		delete(w.delistedShards, id)
+	}
+}
+
+// hasUnstartedChild reports whether a listed child of the shard has no stored
+// checkpoint. The checkpoint in memory only spares the read: it can be one the
+// record processor failed to store.
+func (w *Worker) hasUnstartedChild(parentID string) bool {
+	for _, shard := range w.shardStatus {
+		if shard.ParentShardId != parentID && shard.AdjacentParentShardId != parentID {
+			continue
+		}
+		if shard.GetCheckpoint() == "" {
+			return true
+		}
+		row, err := fetchRow(w.checkpointer, shard.ID)
+		if err != nil || row.GetCheckpoint() == "" {
+			return true
+		}
+	}
+	return false
 }

@@ -39,10 +39,12 @@ import (
 type ShardStatus struct {
 	ID            string
 	ParentShardId string
-	Checkpoint    string
-	AssignedTo    string
-	Mux           *sync.RWMutex
-	LeaseTimeout  time.Time
+	// AdjacentParentShardId is the second parent of a shard created by a merge.
+	AdjacentParentShardId string
+	Checkpoint            string
+	AssignedTo            string
+	Mux                   *sync.RWMutex
+	LeaseTimeout          time.Time
 	// Shard Range
 	StartingSequenceNumber string
 	// child shard doesn't have end sequence number

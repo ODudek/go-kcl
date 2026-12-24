@@ -571,44 +571,6 @@ func TestPollingConsumer_CancelsAReadInProgress(t *testing.T) {
 	}
 }
 
-// parentCheckpointer reports the parent shard as still being processed.
-type parentCheckpointer struct{ handOverCheckpointer }
-
-func (c *parentCheckpointer) FetchCheckpoint(s *par.ShardStatus) error {
-	s.SetCheckpoint("c1")
-	return nil
-}
-
-// A child shard's consumer waiting for its parent to finish stops on a
-// shutdown instead of polling the parent until it does.
-func TestPollingConsumer_StopsWaitingForTheParentShardOnShutdown(t *testing.T) {
-	rp := &shutdownProcessor{}
-	stop := make(chan struct{})
-	cfg := handOverConfig()
-	cfg.ParentShardPollIntervalMillis = int(time.Hour / time.Millisecond)
-	shard := handOverShard()
-	shard.ParentShardId = "parent"
-	sc := &PollingShardConsumer{
-		commonShardConsumer: commonShardConsumer{
-			shard: shard, kc: &recordsKinesis{}, checkpointer: &parentCheckpointer{}, recordProcessor: rp,
-			kclConfig: cfg, mService: metrics.NoopMonitoringService{},
-		},
-		stop: &stop, consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
-	}
-
-	done := make(chan error, 1)
-	go func() { done <- sc.getRecords() }()
-	close(stop)
-
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the wait for the parent shard did not end on shutdown")
-	}
-	assert.Empty(t, rp.reasons, "the processor was never initialised, so it isn't shut down")
-}
-
 // scriptedKinesis answers GetRecords and GetShardIterator with the given
 // functions, and counts the GetRecords calls.
 type scriptedKinesis struct {
@@ -811,30 +773,4 @@ func (k *blockingIteratorKinesis) GetShardIterator(ctx context.Context, _ *kines
 	k.once.Do(func() { close(k.calling) })
 	<-ctx.Done()
 	return nil, ctx.Err()
-}
-
-// The fan-out consumer of a child shard stops waiting for its parent on a
-// shutdown too.
-func TestFanOutConsumer_StopsWaitingForTheParentShardOnShutdown(t *testing.T) {
-	stop := make(chan struct{})
-	cfg := handOverConfig()
-	cfg.ParentShardPollIntervalMillis = int(time.Hour / time.Millisecond)
-	rp := &shutdownProcessor{}
-	sc := newFanOutConsumer(&parentCheckpointer{}, rp, cfg)
-	sc.shard.ParentShardId = "parent"
-	sc.kc = &recordsKinesis{}
-	sc.stop = &stop
-
-	done := make(chan error, 1)
-	go func() { done <- sc.getRecords() }()
-	time.Sleep(20 * time.Millisecond) // waiting for the parent
-	close(stop)
-
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the wait for the parent shard did not end on shutdown")
-	}
-	assert.Empty(t, rp.reasons)
 }

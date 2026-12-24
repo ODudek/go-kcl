@@ -29,7 +29,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kinesis"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis/types"
 
-	chk "github.com/ODudek/go-kcl/clientlibrary/checkpoint"
 	"github.com/ODudek/go-kcl/clientlibrary/config"
 	kcl "github.com/ODudek/go-kcl/clientlibrary/interfaces"
 	"github.com/ODudek/go-kcl/clientlibrary/metrics"
@@ -103,18 +102,6 @@ func (sc *PollingShardConsumer) getRecords() error {
 	}()
 
 	log := sc.kclConfig.Logger
-
-	// If the shard is child shard, need to wait until the parent finished.
-	if err := sc.waitOnParentShard(*sc.stop); err != nil {
-		if errors.Is(err, errConsumerStopped) {
-			return nil
-		}
-		// If parent shard has been deleted by Kinesis system already, just ignore the error.
-		if err != chk.ErrSequenceIDNotFound {
-			log.Errorf("Error in waiting for parent shard: %v to finish. Error: %+v", sc.shard.ParentShardId, err)
-			return err
-		}
-	}
 
 	// reads is cancelled on a shutdown or when the lease renewal fails (e.g.
 	// another worker claimed the shard). It ends the waits between reads and a

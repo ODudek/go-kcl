@@ -22,7 +22,6 @@ package worker
 import (
 	"context"
 	"errors"
-	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -57,6 +56,11 @@ type commonShardConsumer struct {
 	recordProcessor kcl.IRecordProcessor
 	kclConfig       *config.KinesisClientLibConfiguration
 	mService        metrics.MonitoringService
+	// startAtTrimHorizon makes a shard without a checkpoint start at its first
+	// record although LATEST is configured: it is the child of a shard this
+	// application was reading, so its records follow the ones read there. The
+	// worker decides it (see lineage).
+	startAtTrimHorizon bool
 }
 
 // Cleanup the internal lease cache
@@ -129,7 +133,8 @@ func (sc *commonShardConsumer) canRetryLeaseRenewal(err error, retryAt time.Time
 }
 
 // getStartingPosition gets kinesis stating position.
-// First try to fetch checkpoint. If checkpoint is not found use InitialPositionInStream
+// First try to fetch checkpoint. If checkpoint is not found use InitialPositionInStream,
+// except that startAtTrimHorizon turns LATEST into TRIM_HORIZON.
 func (sc *commonShardConsumer) getStartingPosition() (*types.StartingPosition, error) {
 	err := sc.checkpointer.FetchCheckpoint(sc.shard)
 	if err != nil && err != chk.ErrSequenceIDNotFound {
@@ -143,6 +148,11 @@ func (sc *commonShardConsumer) getStartingPosition() (*types.StartingPosition, e
 			Type:           types.ShardIteratorTypeAfterSequenceNumber,
 			SequenceNumber: &checkpoint,
 		}, nil
+	}
+
+	if sc.startAtTrimHorizon && sc.kclConfig.InitialPositionInStream == config.LATEST {
+		sc.kclConfig.Logger.Debugf("No checkpoint recorded for shard: %v, a child of a shard already consumed, starting with: TRIM_HORIZON", sc.shard.ID)
+		return &types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, nil
 	}
 
 	shardIteratorType := config.InitalPositionInStreamToShardIteratorType(sc.kclConfig.InitialPositionInStream)
@@ -163,42 +173,6 @@ func (sc *commonShardConsumer) getStartingPosition() (*types.StartingPosition, e
 	return &types.StartingPosition{
 		Type: types.ShardIteratorTypeLatest,
 	}, nil
-}
-
-// errConsumerStopped is returned by waitOnParentShard when the worker shuts
-// down while the consumer waits; the consumer then just returns.
-var errConsumerStopped = errors.New("consumer stopped")
-
-// waitOnParentShard waits until the parent shard, if any, has been fully
-// processed, or until stop is closed.
-func (sc *commonShardConsumer) waitOnParentShard(stop <-chan struct{}) error {
-	if len(sc.shard.ParentShardId) == 0 {
-		return nil
-	}
-
-	pshard := &par.ShardStatus{
-		ID:  sc.shard.ParentShardId,
-		Mux: &sync.RWMutex{},
-	}
-
-	for {
-		if err := sc.checkpointer.FetchCheckpoint(pshard); err != nil {
-			return err
-		}
-
-		// Parent shard is finished.
-		if pshard.GetCheckpoint() == chk.ShardEnd {
-			return nil
-		}
-
-		timer := time.NewTimer(time.Duration(sc.kclConfig.ParentShardPollIntervalMillis) * time.Millisecond)
-		select {
-		case <-timer.C:
-		case <-stop:
-			timer.Stop()
-			return errConsumerStopped
-		}
-	}
 }
 
 func (sc *commonShardConsumer) processRecords(getRecordsStartTime time.Time, records []types.Record, millisBehindLatest *int64, recordCheckpointer kcl.IRecordProcessorCheckpointer) error {
