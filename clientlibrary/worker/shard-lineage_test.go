@@ -87,7 +87,7 @@ func newLineageWorker(position config.InitialPositionInStream, table rows, shard
 	w := &Worker{
 		workerID: "worker-1", kclConfig: cfg, checkpointer: cp, processorFactory: &recordLog{},
 		mService: metrics.NoopMonitoringService{}, shardStatus: map[string]*par.ShardStatus{},
-		consumers: map[string]bool{}, endedShards: map[string]bool{}, delistedShards: map[string]bool{},
+		consumers: map[string]bool{}, delistedShards: map[string]bool{},
 		shardEnded: make(chan struct{}, 1),
 	}
 	for _, s := range shards {
@@ -341,8 +341,8 @@ func TestAcquireLeases_UnstoredShardEndWithoutAStoredCheckpointIsDropped(t *test
 }
 
 // eventLoop must find the shard no longer consumed when it is woken, and is
-// woken once per shard.
-func TestConsumerExited_WakesTheLoopOncePerEndedShard(t *testing.T) {
+// woken only for a shard that ended.
+func TestConsumerExited_WakesTheLoopForAnEndedShard(t *testing.T) {
 	w, _ := newLineageWorker(config.LATEST, nil, open("s"), closed("p"), closed("q"))
 	exit := func(id, checkpoint string) (woken bool) {
 		w.setConsuming(id, true)
@@ -359,11 +359,9 @@ func TestConsumerExited_WakesTheLoopOncePerEndedShard(t *testing.T) {
 
 	assert.False(t, exit("s", "5"), "an error or a handover, not the end of the shard")
 	assert.True(t, exit("p", chk.ShardEnd))
-	assert.False(t, exit("p", chk.ShardEnd), "p's SHARD_END could not be stored and it was read again")
 	assert.True(t, exit("q", chk.ShardEnd))
 
 	// Two shards that end before the loop gets to it share one wake-up.
-	w.endedShards = map[string]bool{}
 	w.consumerExited(w.shardStatus["p"])
 	w.consumerExited(w.shardStatus["q"])
 	assert.Len(t, w.shardEnded, 1)

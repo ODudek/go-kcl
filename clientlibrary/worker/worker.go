@@ -73,9 +73,6 @@ type Worker struct {
 	// its lease.
 	consumersMu sync.Mutex
 	consumers   map[string]bool
-	// endedShards holds the shards whose consumer has woken eventLoop through
-	// shardEnded. Guarded by consumersMu.
-	endedShards map[string]bool
 	// shardEnded wakes eventLoop when a consumer has processed its shard to the
 	// end, so the child shards are leased at once. It has room for one signal:
 	// one iteration covers every shard that ended before it.
@@ -215,7 +212,6 @@ func (w *Worker) initialize() error {
 
 	w.shardStatus = make(map[string]*par.ShardStatus)
 	w.consumers = make(map[string]bool)
-	w.endedShards = make(map[string]bool)
 	w.shardEnded = make(chan struct{}, 1)
 	w.delistedShards = make(map[string]bool)
 	w.lineage = nil
@@ -351,20 +347,13 @@ func (w *Worker) startConsumer(shard *par.ShardStatus) {
 // eventLoop reads the stored checkpoint of the shards this worker doesn't
 // consume, and children wait until that one says SHARD_END.
 //
-// Each shard wakes eventLoop only once. Storing SHARD_END can fail; the shard
-// is then leased and read again, and if that kept failing, waking eventLoop
-// every time would make it spin.
+// A SHARD_END that couldn't be stored doesn't wake eventLoop: the record
+// processor's checkpointer takes it back from memory. The shard is then leased
+// and read again at the normal intervals, so a store that keeps failing doesn't
+// make eventLoop spin.
 func (w *Worker) consumerExited(shard *par.ShardStatus) {
 	w.setConsuming(shard.ID, false)
 	if shard.GetCheckpoint() != chk.ShardEnd {
-		return
-	}
-
-	w.consumersMu.Lock()
-	again := w.endedShards[shard.ID]
-	w.endedShards[shard.ID] = true
-	w.consumersMu.Unlock()
-	if again {
 		return
 	}
 
@@ -821,9 +810,6 @@ func (w *Worker) syncShard() error {
 			// remove the shard from local status cache
 			delete(w.shardStatus, shard.ID)
 			w.delistedShards[shard.ID] = true
-			w.consumersMu.Lock()
-			delete(w.endedShards, shard.ID)
-			w.consumersMu.Unlock()
 		}
 	}
 	w.removeDelistedShards()

@@ -534,7 +534,8 @@ func TestResharding_FailedShardEndIsRetriedAndBlocksTheChildren(t *testing.T) {
 }
 
 // When SHARD_END can never be stored, the parent's consumer ends over and over.
-// Only the first time wakes the worker; the rest wait for the normal interval.
+// That doesn't wake the worker: it leases the parent again after the normal
+// interval.
 func TestResharding_FailingShardEndDoesNotSpin(t *testing.T) {
 	stream, log := &fakeStream{}, &recordLog{}
 	stream.add("p")
@@ -544,10 +545,10 @@ func TestResharding_FailingShardEndDoesNotSpin(t *testing.T) {
 	cp := &endFailingCheckpointer{Checkpointer: redisCheckpointer(t, miniredis.RunT(t), cfg), failures: 1 << 30}
 	startWorker(t, stream, cp, cfg, log)
 
-	require.Eventually(t, func() bool { return cp.attempts() == 2 }, 10*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return cp.attempts() == 1 }, 10*time.Second, time.Millisecond)
 	time.Sleep(300 * time.Millisecond)
-	assert.Equal(t, 2, cp.attempts())
-	assert.Equal(t, 2, stream.syncs(), "the start and one wake-up")
+	assert.Equal(t, 1, cp.attempts())
+	assert.Equal(t, 1, stream.syncs(), "only the one at the start")
 }
 
 // A shard sync that fails right after a shard ended is retried after
