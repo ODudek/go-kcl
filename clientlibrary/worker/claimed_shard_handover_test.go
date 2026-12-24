@@ -232,9 +232,10 @@ func TestFanOutConsumer_HandsAClaimedShardOverGracefully(t *testing.T) {
 	cfg := handOverConfig().WithLogger(logger.NewSlogLogger(slog.New(slog.NewJSONHandler(&logs, nil))))
 	sc := newFanOutConsumer(cp, rp, cfg)
 
-	_, done, err := sc.refreshLease(NewRecordProcessorCheckpoint(sc.shard, cp))
-	require.NoError(t, err, "a handover is not an error")
-	assert.True(t, done)
+	_, err := sc.refreshLease()
+	require.True(t, isShardClaimed(err), "getRecords hands the shard over")
+	require.NoError(t, leaseEndError(err), "a handover is not an error")
+	sc.handOverClaimedShard(NewRecordProcessorCheckpoint(sc.shard, cp))
 	assert.Equal(t, []kcl.ShutdownReason{kcl.ZOMBIE}, rp.reasons)
 	require.NoError(t, rp.err)
 	assert.Equal(t, []string{"seq-9"}, cp.checkpoints, "the checkpoint is made while the lease is still held")
@@ -247,28 +248,26 @@ func TestFanOutConsumer_RefreshLease(t *testing.T) {
 	t.Run("renewed", func(t *testing.T) {
 		rp := &shutdownProcessor{}
 		sc := newFanOutConsumer(&handOverCheckpointer{}, rp, cfg)
-		next, done, err := sc.refreshLease(nil)
+		next, err := sc.refreshLease()
 		require.NoError(t, err)
-		assert.False(t, done)
 		assert.Equal(t, 10*time.Millisecond, next)
 		assert.Empty(t, rp.reasons)
 	})
 	t.Run("transient error while the lease is held", func(t *testing.T) {
 		rp := &shutdownProcessor{}
 		sc := newFanOutConsumer(&renewalCheckpointer{errs: []error{errStoreTimeout}}, rp, cfg)
-		next, done, err := sc.refreshLease(nil)
-		require.NoError(t, err)
-		assert.False(t, done, "retried while the lease is held")
+		next, err := sc.refreshLease()
+		require.NoError(t, err, "retried while the lease is held")
 		assert.Equal(t, 10*time.Millisecond, next)
 		assert.Empty(t, rp.reasons)
 	})
 	t.Run("lease taken", func(t *testing.T) {
 		rp := &shutdownProcessor{}
 		sc := newFanOutConsumer(&renewalCheckpointer{errs: []error{chk.ErrLeaseNotAcquired{Cause: "taken"}}}, rp, cfg)
-		_, done, err := sc.refreshLease(nil)
-		require.NoError(t, err)
-		assert.True(t, done)
-		assert.Empty(t, rp.reasons, "no handover once the lease has moved")
+		_, err := sc.refreshLease()
+		require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{}, "the consumer stops")
+		assert.False(t, isShardClaimed(err), "no handover once the lease has moved")
+		assert.NoError(t, leaseEndError(err), "a lease that moved is not a failure")
 	})
 }
 
@@ -286,9 +285,9 @@ func TestHandOverClaimedShard_LateCheckpointIsRefused(t *testing.T) {
 	sc := newFanOutConsumer(cp, rp, handOverConfig())
 	sc.shard.SetLeaseTimeout(time.Now().Add(-time.Second))
 
-	_, done, err := sc.refreshLease(NewRecordProcessorCheckpoint(sc.shard, cp))
-	require.NoError(t, err)
-	assert.True(t, done, "the consumer stops and releases the lease")
+	_, err := sc.refreshLease()
+	require.True(t, isShardClaimed(err), "the consumer stops and releases the lease")
+	sc.handOverClaimedShard(NewRecordProcessorCheckpoint(sc.shard, cp))
 	assert.Equal(t, []kcl.ShutdownReason{kcl.ZOMBIE}, rp.reasons)
 	assert.ErrorAs(t, rp.err, &chk.ErrLeaseNotAcquired{})
 	assert.Empty(t, cp.checkpoints)

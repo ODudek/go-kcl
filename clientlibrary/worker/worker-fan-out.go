@@ -31,6 +31,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kinesis/types"
 )
 
+// errConsumerNotReady is returned by fetchConsumerARN while the consumer isn't
+// ACTIVE, as is expected just after this or another worker registered it.
+var errConsumerNotReady = errors.New("enhanced fan-out consumer is not ready yet")
+
 // fetchConsumerARNWithRetry tries to fetch consumer ARN. Retries 10 times with exponential backoff in case of an error
 func (w *Worker) fetchConsumerARNWithRetry() (string, error) {
 	for retry := 0; ; retry++ {
@@ -40,7 +44,11 @@ func (w *Worker) fetchConsumerARNWithRetry() (string, error) {
 		}
 		if retry < 10 {
 			sleepDuration := time.Duration(math.Exp2(float64(retry))*100) * time.Millisecond
-			w.kclConfig.Logger.Errorf("Could not get consumer ARN: %v, retrying after: %s", err, sleepDuration)
+			if errors.Is(err, errConsumerNotReady) {
+				w.kclConfig.Logger.Infof("Waiting for the consumer ARN: %v, retrying after: %s", err, sleepDuration)
+			} else {
+				w.kclConfig.Logger.Errorf("Could not get consumer ARN: %v, retrying after: %s", err, sleepDuration)
+			}
 			time.Sleep(sleepDuration)
 			continue
 		}
@@ -71,7 +79,7 @@ func (w *Worker) fetchConsumerARN() (string, error) {
 	if err == nil {
 		log.Infof("Enhanced fan-out consumer found, consumer status: %s", streamConsumerDescription.ConsumerDescription.ConsumerStatus)
 		if streamConsumerDescription.ConsumerDescription.ConsumerStatus != types.ConsumerStatusActive {
-			return "", fmt.Errorf("consumer is not in active status yet, current status: %s", streamConsumerDescription.ConsumerDescription.ConsumerStatus)
+			return "", fmt.Errorf("%w, current status: %s", errConsumerNotReady, streamConsumerDescription.ConsumerDescription.ConsumerStatus)
 		}
 		return *streamConsumerDescription.ConsumerDescription.ConsumerARN, nil
 	}
@@ -84,12 +92,18 @@ func (w *Worker) fetchConsumerARN() (string, error) {
 			ConsumerName: &w.kclConfig.EnhancedFanOutConsumerName,
 			StreamARN:    streamDescription.StreamDescription.StreamARN,
 		})
+		var inUseErr *types.ResourceInUseException
+		if errors.As(err, &inUseErr) {
+			// Another worker registered it since it was described, or the
+			// stream itself isn't active yet. The retry finds out.
+			return "", fmt.Errorf("%w, registration refused for now: %w", errConsumerNotReady, err)
+		}
 		if err != nil {
 			log.Errorf("Could not register enhanced fan-out consumer: %v", err)
 			return "", err
 		}
 		if out.Consumer.ConsumerStatus != types.ConsumerStatusActive {
-			return "", fmt.Errorf("consumer is not in active status yet, current status: %s", out.Consumer.ConsumerStatus)
+			return "", fmt.Errorf("%w, current status: %s", errConsumerNotReady, out.Consumer.ConsumerStatus)
 		}
 		return *out.Consumer.ConsumerARN, nil
 	}

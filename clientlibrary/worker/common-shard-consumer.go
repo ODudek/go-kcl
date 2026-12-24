@@ -192,7 +192,7 @@ func (sc *commonShardConsumer) processRecords(getRecordsStartTime time.Time, rec
 
 	input := &kcl.ProcessRecordsInput{
 		Records:            dars,
-		MillisBehindLatest: *millisBehindLatest,
+		MillisBehindLatest: aws.ToInt64(millisBehindLatest),
 		Checkpointer:       recordCheckpointer,
 	}
 
@@ -221,6 +221,9 @@ func (sc *commonShardConsumer) processRecords(getRecordsStartTime time.Time, rec
 
 	sc.mService.IncrRecordsProcessed(sc.shard.ID, recordLength)
 	sc.mService.IncrBytesProcessed(sc.shard.ID, recordBytes)
-	sc.mService.MillisBehindLatest(sc.shard.ID, float64(*millisBehindLatest))
+	if millisBehindLatest != nil {
+		// Left out rather than reported as 0, which would mean caught up.
+		sc.mService.MillisBehindLatest(sc.shard.ID, float64(*millisBehindLatest))
+	}
 	return nil
 }
