@@ -388,7 +388,7 @@ func (checkpointer *DynamoCheckpoint) FetchCheckpoint(shard *par.ShardStatus) er
 		if err != nil {
 			return err
 		}
-		shard.LeaseTimeout = currentLeaseTimeout
+		shard.SetLeaseTimeout(currentLeaseTimeout)
 	}
 
 	sequenceID, ok := checkpoint[chk.SequenceNumberKey]

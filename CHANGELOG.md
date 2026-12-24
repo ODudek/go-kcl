@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-24
+
+### Upgrade notes
+
+- **`MaxRetryCount` now applies to enhanced fan-out subscriptions too.** The first failed subscription used to end the consumer.
+- `make integration-test` runs the new suite, which needs neither AWS nor Docker. The tests against real AWS it used to run are now `make aws-test`.
+
+### Added
+
+- Integration tests (`test/integration`) that run the worker against [stratus](https://github.com/stratus-emulator/stratus), an AWS emulator that runs in the test process, with the DynamoDB and Redis checkpointers: resuming, splits and merges, streams resharded before the application started, failover, lease stealing, enhanced fan-out and KPL records. They run in CI, and a release isn't tagged without them. They are a module of their own, so the library's dependencies don't change.
+
+### Fixed
+
+- **Enhanced fan-out: a slow `ProcessRecords` no longer loses the shard.** The lease was renewed in the same loop that called the record processor, so a batch that took longer than the lease let another worker take the shard while it was still being processed. It is now renewed in its own goroutine, as with polling.
+- **Enhanced fan-out: a failed subscription or a broken event stream is retried** with exponential, jittered backoff, up to `MaxRetryCount` times in a row: `ResourceInUseException` (Kinesis refuses a new subscription within 5 seconds of the last one, for example when a shard changes hands), `LimitExceededException`, throttling, and network and server errors. The error a stream ends with is logged; it was ignored.
+- **Enhanced fan-out: a stream that ends before its first event no longer releases the shard.** The consumer subscribes again from where it started. With `LATEST`, that is the server's time of the first subscription less a second, so records written in between aren't skipped; up to about two seconds of earlier records may be delivered.
+- Enhanced fan-out: a shutdown or a lease-stealing claim cancels `SubscribeToShard` and every wait. Subscriptions to a shard are at least 5 seconds apart, as Kinesis requires.
+- Enhanced fan-out: a stream consumer that is still being created, or that another worker is registering at the same time, is waited for without logging errors.
+- An event or a response without `MillisBehindLatest` no longer panics the consumer. The metric is left out then.
+- **A lease renewal in progress when a consumer stops no longer takes the lease back after its release** (polling). The shard then stayed unread until the lease expired.
+- DynamoDB `FetchCheckpoint` sets the shard's lease timeout under its lock.
+
 ## [0.9.1] - 2026-12-24
 
 ### Upgrade notes
