@@ -41,6 +41,9 @@ import (
 // after which the release would make no difference.
 const releaseTimeout = 5 * time.Second
 
+// minRenewalTimeout is the least time a lease renewal gets, see renewHeldLease.
+const minRenewalTimeout = time.Second
+
 type shardConsumer interface {
 	// getRecords reads the shard until it ends, the lease is lost or stopping is
 	// cancelled. ctx is cancelled when a shutdown has run out of time: it is the
@@ -49,9 +52,9 @@ type shardConsumer interface {
 	getRecords(ctx, stopping context.Context) error
 }
 
-// KinesisSubscriberGetter abstracts the Kinesis API operations required by shard consumers.
+// kinesisClient abstracts the Kinesis API operations required by shard consumers.
 // It enables dependency injection for testing and custom AWS configurations.
-type KinesisSubscriberGetter interface {
+type kinesisClient interface {
 	SubscribeToShard(ctx context.Context, params *kinesis.SubscribeToShardInput, optFns ...func(*kinesis.Options)) (*kinesis.SubscribeToShardOutput, error)
 	GetShardIterator(ctx context.Context, params *kinesis.GetShardIteratorInput, optFns ...func(*kinesis.Options)) (*kinesis.GetShardIteratorOutput, error)
 	GetRecords(ctx context.Context, params *kinesis.GetRecordsInput, optFns ...func(*kinesis.Options)) (*kinesis.GetRecordsOutput, error)
@@ -60,7 +63,7 @@ type KinesisSubscriberGetter interface {
 // commonShardConsumer implements common functionality for regular and enhanced fan-out consumers
 type commonShardConsumer struct {
 	shard           *par.ShardStatus
-	kc              KinesisSubscriberGetter
+	kc              kinesisClient
 	checkpointer    chk.Checkpointer
 	recordProcessor kcl.IRecordProcessor
 	kclConfig       *config.KinesisClientLibConfiguration
@@ -151,6 +154,18 @@ func leaseLost(err error) bool {
 	return err != nil && !isShardClaimed(err)
 }
 
+// renewHeldLease renews the lease this worker holds, for as long as it holds it:
+// a call that isn't answered, such as in a network partition, must not keep the
+// record processor going on a shard another worker has taken over. A lease that
+// has (nearly) expired, because the process was suspended, still gets one try,
+// as nobody may have taken it yet.
+func (sc *commonShardConsumer) renewHeldLease(ctx context.Context, workerID string) error {
+	timeout := max(time.Until(sc.shard.GetLeaseTimeout()), minRenewalTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return sc.checkpointer.GetLease(ctx, sc.shard, workerID)
+}
+
 // canRetryLeaseRenewal reports whether a failed lease renewal can be tried
 // again at retryAt instead of giving the shard up: the lease was not lost to
 // another worker, and is still held at retryAt. A short outage of the
@@ -186,7 +201,7 @@ func (sc *commonShardConsumer) getStartingPosition(ctx context.Context) (*types.
 		return &types.StartingPosition{Type: types.ShardIteratorTypeTrimHorizon}, nil
 	}
 
-	shardIteratorType := config.InitalPositionInStreamToShardIteratorType(sc.kclConfig.InitialPositionInStream)
+	shardIteratorType := config.InitialPositionInStreamToShardIteratorType(sc.kclConfig.InitialPositionInStream)
 	sc.kclConfig.Logger.Debugf("No checkpoint recorded for shard: %v, starting with: %v", sc.shard.ID, aws.ToString(shardIteratorType))
 	if sc.kclConfig.InitialPositionInStream == config.AT_TIMESTAMP {
 		return &types.StartingPosition{

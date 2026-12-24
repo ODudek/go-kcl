@@ -144,8 +144,9 @@ type workerRun struct {
 	// ctx is cancelled by abort, or once the worker has stopped. Everything
 	// that a graceful shutdown must let finish uses it: the record processors'
 	// batches and checkpoints, and the leases.
+	// Its cause is the error of the Shutdown that ran out of time, if one did.
 	ctx   context.Context
-	abort context.CancelFunc
+	abort context.CancelCauseFunc
 	// stopping is cancelled by stop. Everything that a shutdown must not wait
 	// for uses it: sleeps, and reads from Kinesis and the lease table. It is
 	// derived from ctx.
@@ -174,7 +175,7 @@ func (w *Worker) beginRun(ctx context.Context) (*workerRun, error) {
 		return nil, ErrAlreadyStarted
 	}
 	run := &workerRun{done: make(chan struct{})}
-	run.ctx, run.abort = context.WithCancel(context.WithoutCancel(ctx))
+	run.ctx, run.abort = context.WithCancelCause(context.WithoutCancel(ctx))
 	run.stopping, run.stop = context.WithCancel(run.ctx)
 	w.run = run
 	return run, nil
@@ -194,8 +195,9 @@ func (w *Worker) beginRun(ctx context.Context) (*workerRun, error) {
 //
 // Run returns nil when the worker has stopped cleanly, the error of Start when
 // it couldn't be started, also because ctx was cancelled meanwhile, or an error
-// wrapping context.DeadlineExceeded when the shutdown ran out of time. It also
-// returns when Shutdown is called from elsewhere.
+// wrapping context.DeadlineExceeded when the shutdown ran out of time. When
+// Shutdown is called from elsewhere, Run returns with it: nil, or an error
+// wrapping the one of Shutdown.
 func (w *Worker) Run(ctx context.Context) error {
 	run, err := w.start(ctx)
 	if err != nil {
@@ -203,7 +205,11 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	select {
 	case <-ctx.Done():
-	case <-run.ctx.Done(): // Shutdown was called, and succeeded or ran out of time
+	case <-run.ctx.Done(): // Shutdown was called elsewhere
+		if run.finished() {
+			return nil
+		}
+		return fmt.Errorf("the worker did not stop in the time given to Shutdown: %w", context.Cause(run.ctx))
 	}
 
 	graceMillis := w.kclConfig.ShutdownGraceMillis
@@ -251,14 +257,14 @@ func (w *Worker) start(ctx context.Context) (*workerRun, error) {
 		if ctx.Err() == nil && run.stopping.Err() != nil {
 			err = fmt.Errorf("the worker was shut down while it was starting: %w", err)
 		}
-		run.abort()
+		run.abort(nil)
 		close(run.done)
 		return nil, err
 	}
 
 	log.Infof("Starting worker event loop.")
 	go func() {
-		defer run.abort()
+		defer run.abort(nil)
 		defer close(run.done)
 		w.eventLoop(run.ctx, run.stopping)
 		// Every consumer has finished. Not earlier, not even when the shutdown
@@ -317,8 +323,12 @@ func (w *Worker) shutdown(ctx context.Context, run *workerRun) error {
 	if run.finished() {
 		return nil
 	}
-	run.abort()
-	log.Warnf("Worker shutdown ran out of time: %v. Shards still being processed, whose leases are left to expire: %v", ctx.Err(), w.consumedShards())
+	run.abort(ctx.Err())
+	if shards := w.consumedShards(); len(shards) > 0 {
+		log.Warnf("Worker shutdown ran out of time: %v. Shards still being processed, whose leases are left to expire: %v", ctx.Err(), shards)
+	} else {
+		log.Warnf("Worker shutdown ran out of time: %v. Every shard was released; still waiting for the monitoring service or the lease table", ctx.Err())
+	}
 	return ctx.Err()
 }
 
@@ -400,14 +410,14 @@ func (w *Worker) newShardConsumer(shard *par.ShardStatus, startAtTrimHorizon boo
 	}
 	if w.kclConfig.EnableEnhancedFanOutConsumer {
 		w.kclConfig.Logger.Infof("Start enhanced fan-out shard consumer for shard: %v", shard.ID)
-		return &FanOutShardConsumer{
+		return &fanOutShardConsumer{
 			commonShardConsumer: common,
 			consumerARN:         w.consumerARN,
 			consumerID:          w.workerID,
 		}
 	}
 	w.kclConfig.Logger.Infof("Start polling shard consumer for shard: %v", shard.ID)
-	return &PollingShardConsumer{
+	return &pollingShardConsumer{
 		commonShardConsumer: common,
 		streamName:          w.streamName,
 		consumerID:          w.workerID,
@@ -987,8 +997,7 @@ func (w *Worker) getShardIDs(ctx context.Context, nextToken string, shardInfo ma
 	if listShards.NextToken != nil {
 		err := w.getShardIDs(ctx, aws.ToString(listShards.NextToken), shardInfo)
 		if err != nil {
-			log.Errorf("Error in ListShards: %s Error: %+v Request: %s", w.streamName, err, args)
-			return err
+			return err // logged where it occurred
 		}
 	}
 
@@ -1038,7 +1047,9 @@ func (w *Worker) removeDelistedShards(ctx context.Context) {
 			continue
 		}
 		if err := w.checkpointer.RemoveLeaseInfo(ctx, id); err != nil {
-			log.Errorf("Failed to remove shard lease info: %s Error: %+v", id, err)
+			if ctx.Err() == nil {
+				log.Errorf("Failed to remove shard lease info: %s Error: %+v", id, err)
+			}
 			continue
 		}
 		delete(w.delistedShards, id)

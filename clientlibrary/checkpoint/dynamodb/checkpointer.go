@@ -406,15 +406,14 @@ func (checkpointer *DynamoCheckpoint) FetchCheckpoint(ctx context.Context, shard
 
 // RemoveLeaseInfo to remove lease info for shard entry in dynamoDB because the shard no longer exists in Kinesis
 func (checkpointer *DynamoCheckpoint) RemoveLeaseInfo(ctx context.Context, shardID string) error {
-	err := checkpointer.removeItem(ctx, shardID)
-
-	if err != nil {
-		checkpointer.log.Errorf("Error in removing lease info for shard: %s, Error: %+v", shardID, err)
-	} else {
-		checkpointer.log.Infof("Lease info for shard: %s has been removed.", shardID)
+	if err := checkpointer.removeItem(ctx, shardID); err != nil {
+		if ctx.Err() == nil {
+			checkpointer.log.Errorf("Error in removing lease info for shard: %s, Error: %+v", shardID, err)
+		}
+		return err
 	}
-
-	return err
+	checkpointer.log.Infof("Lease info for shard: %s has been removed.", shardID)
+	return nil
 }
 
 // RemoveLeaseOwner releases this worker's lease on the shard: it removes the

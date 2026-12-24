@@ -38,12 +38,12 @@ func (c *renewalCheckpointer) GetLease(ctx context.Context, s *par.ShardStatus, 
 	return nil
 }
 
-func newRenewingConsumer(cp chk.Checkpointer, leaseTimeout time.Time) *PollingShardConsumer {
+func newRenewingConsumer(cp chk.Checkpointer, leaseTimeout time.Time) *pollingShardConsumer {
 	shard := &par.ShardStatus{ID: "s1", Mux: &sync.RWMutex{}}
 	shard.SetLeaseTimeout(leaseTimeout)
 	cfg := config.NewKinesisClientLibConfig("app", "stream", "us-east-1", "worker-1").
 		WithLeaseRefreshWaitTime(10)
-	return &PollingShardConsumer{
+	return &pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard:        shard,
 			checkpointer: cp,

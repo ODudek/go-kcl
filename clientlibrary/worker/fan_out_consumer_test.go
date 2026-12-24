@@ -94,7 +94,7 @@ func newFanOutKinesis(t *testing.T, answers ...func(*streamWriter)) *fanOutKines
 		assert.Eventually(t, func() bool {
 			k.mu.Lock()
 			defer k.mu.Unlock()
-			return k.open == 0 && !strings.Contains(goroutines(), "FanOutShardConsumer") &&
+			return k.open == 0 && !strings.Contains(goroutines(), "fanOutShardConsumer") &&
 				!strings.Contains(goroutines(), "EventStream")
 		}, testTimeout, time.Millisecond, "a stream or a goroutine was left behind")
 		k.server.Close()
@@ -264,7 +264,7 @@ func (p *fanOutProcessor) waitFor(n string) {
 
 type fanOutRun struct {
 	t        *testing.T
-	sc       *FanOutShardConsumer
+	sc       *fanOutShardConsumer
 	kc       *fanOutKinesis
 	cp       *handOverCheckpointer
 	rp       *fanOutProcessor

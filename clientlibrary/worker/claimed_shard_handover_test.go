@@ -151,7 +151,7 @@ func TestPollingConsumer_HandsAClaimedShardOverGracefully(t *testing.T) {
 	defer stop()
 	var logs bytes.Buffer
 	cfg := handOverConfig().WithLogger(logger.NewSlogLogger(slog.New(slog.NewJSONHandler(&logs, nil))))
-	sc := &PollingShardConsumer{
+	sc := &pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard:           handOverShard(),
 			kc:              &recordsKinesis{},
@@ -192,8 +192,8 @@ func TestPollingConsumer_HandsAClaimedShardOverGracefully(t *testing.T) {
 	assert.NotContains(t, logs.String(), `"level":"ERROR"`)
 }
 
-func newFanOutConsumer(cp chk.Checkpointer, rp kcl.IRecordProcessor, cfg *config.KinesisClientLibConfiguration) *FanOutShardConsumer {
-	return &FanOutShardConsumer{
+func newFanOutConsumer(cp chk.Checkpointer, rp kcl.IRecordProcessor, cfg *config.KinesisClientLibConfiguration) *fanOutShardConsumer {
+	return &fanOutShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard:           handOverShard(),
 			checkpointer:    cp,
@@ -350,7 +350,7 @@ func TestPollingConsumer_HandsOverWhileThrottled(t *testing.T) {
 	defer stop()
 	kc := &throttledKinesis{}
 	cfg := handOverConfig().WithMaxRetryCount(1000)
-	sc := &PollingShardConsumer{
+	sc := &pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard: handOverShard(), kc: kc, checkpointer: cp, recordProcessor: rp,
 			kclConfig: cfg, mService: metrics.NoopMonitoringService{},
@@ -382,7 +382,7 @@ func TestPollingConsumer_ShutsDownWhileThrottled(t *testing.T) {
 	defer stop()
 	kc := &throttledKinesis{}
 	cfg := handOverConfig().WithMaxRetryCount(1000)
-	sc := &PollingShardConsumer{
+	sc := &pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard: handOverShard(), kc: kc, checkpointer: &handOverCheckpointer{}, recordProcessor: rp,
 			kclConfig: cfg, mService: metrics.NoopMonitoringService{},
@@ -444,7 +444,7 @@ func TestPollingConsumer_WaitsEndOnShutdownOrClaim(t *testing.T) {
 			defer stop()
 			kc := &idleKinesis{}
 			cfg := handOverConfig().WithIdleTimeBetweenReadsInMillis(int(time.Hour / time.Millisecond))
-			sc := &PollingShardConsumer{
+			sc := &pollingShardConsumer{
 				commonShardConsumer: commonShardConsumer{
 					shard: handOverShard(), kc: kc, checkpointer: cp, recordProcessor: rp,
 					kclConfig: cfg, mService: metrics.NoopMonitoringService{},
@@ -478,7 +478,7 @@ func TestPollingConsumer_ClampsMaxRecords(t *testing.T) {
 		cfg := handOverConfig()
 		cfg.MaxRetryCount = 0 // give up after the first throttled read
 		cfg.MaxRecords = set
-		sc := &PollingShardConsumer{
+		sc := &pollingShardConsumer{
 			commonShardConsumer: commonShardConsumer{
 				shard: handOverShard(), kc: kc, checkpointer: &handOverCheckpointer{}, recordProcessor: &shutdownProcessor{},
 				kclConfig: cfg, mService: metrics.NoopMonitoringService{},
@@ -539,7 +539,7 @@ func TestPollingConsumer_CancelsAReadInProgress(t *testing.T) {
 			stopping, stop := context.WithCancel(context.Background())
 			defer stop()
 			kc := &blockingKinesis{}
-			sc := &PollingShardConsumer{
+			sc := &pollingShardConsumer{
 				commonShardConsumer: commonShardConsumer{
 					shard: handOverShard(), kc: kc, checkpointer: cp, recordProcessor: rp,
 					kclConfig: handOverConfig(), mService: metrics.NoopMonitoringService{},
@@ -601,9 +601,9 @@ func (k *scriptedKinesis) reads() int {
 	return k.calls
 }
 
-func newScriptedConsumer(kc KinesisSubscriberGetter, cp chk.Checkpointer, rp kcl.IRecordProcessor) *PollingShardConsumer {
+func newScriptedConsumer(kc kinesisClient, cp chk.Checkpointer, rp kcl.IRecordProcessor) *pollingShardConsumer {
 	cfg := handOverConfig().WithMaxRetryCount(1000)
-	return &PollingShardConsumer{
+	return &pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard: handOverShard(), kc: kc, checkpointer: cp, recordProcessor: rp,
 			kclConfig: cfg, mService: metrics.NoopMonitoringService{},

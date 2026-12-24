@@ -138,25 +138,32 @@ func (p *MonitoringService) Init(appName, streamName, workerID string) error {
 		Help: "The time taken to process records",
 	}, []string{"kinesisStream", "shard"})
 
-	collectors := []prom.Collector{
-		p.processedBytes,
-		p.processedRecords,
-		p.behindLatestMillis,
-		p.leasesHeld,
-		p.leaseRenewals,
-		p.getRecordsTime,
-		p.processRecordsTime,
-	}
-	for _, c := range collectors {
-		if err := p.registerer.Register(c); err != nil {
-			var are prom.AlreadyRegisteredError
-			if errors.As(err, &are) {
-				continue
-			}
-			return fmt.Errorf("registering collector: %w", err)
+	return errors.Join(
+		register(p.registerer, &p.processedBytes),
+		register(p.registerer, &p.processedRecords),
+		register(p.registerer, &p.behindLatestMillis),
+		register(p.registerer, &p.leasesHeld),
+		register(p.registerer, &p.leaseRenewals),
+		register(p.registerer, &p.getRecordsTime),
+		register(p.registerer, &p.processRecordsTime),
+	)
+}
+
+// register registers the collector, or replaces it with the equal one that is
+// registered already: by an earlier run of the worker, or by another worker of
+// the application in this process. The registry only exports that one.
+func register[C prom.Collector](registerer prom.Registerer, collector *C) error {
+	err := registerer.Register(*collector)
+	var are prom.AlreadyRegisteredError
+	if errors.As(err, &are) {
+		if existing, ok := are.ExistingCollector.(C); ok {
+			*collector = existing
+			return nil
 		}
 	}
-
+	if err != nil {
+		return fmt.Errorf("registering collector: %w", err)
+	}
 	return nil
 }
 
@@ -168,17 +175,18 @@ func (p *MonitoringService) Start() error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(p.gatherer, promhttp.HandlerOpts{}))
 
-	p.server = &http.Server{
+	server := &http.Server{
 		Addr:              p.listenAddress,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	p.server = server
 
 	go func() {
 		p.logger.Infof("Starting Prometheus listener on %s", p.listenAddress)
-		if err := p.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			p.logger.Errorf("Error starting Prometheus metrics endpoint. %+v", err)
 		}
 		p.logger.Infof("Stopped metrics server")

@@ -491,6 +491,28 @@ func TestRun_ReturnsAfterShutdown(t *testing.T) {
 
 // ---- Shutdown ----
 
+// Shutdown was called elsewhere and ran out of time: Run returns with it and
+// doesn't start a grace period of its own.
+func TestRun_ReturnsWhenAShutdownElsewhereRunsOutOfTime(t *testing.T) {
+	for _, graceMillis := range []int{20000, 0} {
+		synctest.Test(t, func(t *testing.T) {
+			wt := newWorkerTest()
+			wt.kclConfig.WithShutdownGraceMillis(graceMillis)
+			batch, release := wt.stuck()
+			res := wt.runIn(t.Context())
+			<-batch
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			require.Equal(t, context.DeadlineExceeded, wt.Shutdown(ctx))
+			require.ErrorIs(t, <-res, context.DeadlineExceeded)
+			assert.Equal(t, 5*time.Second, time.Since(start))
+			release()
+		})
+	}
+}
+
 func TestShutdown_BeforeStartAndRepeated(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		wt := newWorkerTest()
@@ -753,10 +775,13 @@ func TestStart_ContextHasNoEffectAfterwards(t *testing.T) {
 		elapse(time.Minute)
 
 		require.Equal(t, 1, wt.rp.batches)
-		for _, got := range []context.Context{initialize, batch, wt.cp.contextOf("GetLease")} {
+		for _, got := range []context.Context{initialize, batch} {
 			require.NoError(t, got.Err())
 			assert.Equal(t, "v", got.Value(key{}))
 		}
+		// A renewal has a context of its own, which ends with the call.
+		assert.Equal(t, "v", wt.cp.contextOf("GetLease").Value(key{}))
+		assert.True(t, wt.cp.row("s").timeout.After(time.Now()), "the lease is still being renewed")
 		wt.stream.put("s", 1)
 		elapse(time.Minute)
 		assert.Equal(t, 2, wt.rp.batches)
@@ -798,6 +823,34 @@ func TestProcessRecordsContext_CancelledOnLeaseLoss(t *testing.T) {
 
 // A claim leaves the batch alone: it is finished, and the record processor
 // checkpoints it before the lease is released.
+// The lease table doesn't answer the renewals, as in a network partition.
+// Another worker can take the shard over when the lease has expired, so the
+// batch is cancelled then, and a shutdown doesn't wait for the call either.
+func TestProcessRecordsContext_CancelledWhenARenewalHangs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wt := newWorkerTest()
+		wt.cp.onCall = func(ctx context.Context, method string) error {
+			if method != "GetLease" || wt.cp.count(method) == 1 {
+				return nil
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		batch, release := wt.stuck()
+		start := time.Now()
+		require.NoError(t, wt.Start(t.Context()))
+		in := <-batch
+		lease := wt.cp.row("s").timeout.Sub(start)
+
+		elapse(lease - time.Since(start) - time.Millisecond)
+		require.NoError(t, in.Context.Err())
+		elapse(time.Millisecond)
+		require.Error(t, in.Context.Err())
+		release()
+		require.NoError(t, wt.Shutdown(t.Context()))
+	})
+}
+
 func TestProcessRecordsContext_NotCancelledOnAClaim(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		wt := newWorkerTest()
@@ -970,7 +1023,7 @@ func TestConsumers_BatchContext(t *testing.T) {
 					shard: handOverShard(), kc: &recordsKinesis{}, checkpointer: cp, recordProcessor: rp,
 					kclConfig: cfg, mService: metrics.NoopMonitoringService{},
 				}
-				var sc shardConsumer = &PollingShardConsumer{commonShardConsumer: common, consumerID: testWorkerID, mService: common.mService}
+				var sc shardConsumer = &pollingShardConsumer{commonShardConsumer: common, consumerID: testWorkerID, mService: common.mService}
 				if consumer == "fan-out" {
 					next := "c1"
 					if tc.cancelled {
@@ -979,7 +1032,7 @@ func TestConsumers_BatchContext(t *testing.T) {
 						next = ""
 					}
 					common.kc = newFanOutKinesis(t, func(s *streamWriter) { s.accept(); s.event(next, "1"); s.hold() }).client
-					sc = &FanOutShardConsumer{commonShardConsumer: common, consumerID: testWorkerID}
+					sc = &fanOutShardConsumer{commonShardConsumer: common, consumerID: testWorkerID}
 				}
 
 				err := sc.getRecords(context.Background(), stopping)

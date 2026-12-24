@@ -297,9 +297,9 @@ var positionMap = map[InitialPositionInStream]*string{
 	AT_TIMESTAMP: aws.String("AT_TIMESTAMP"),
 }
 
-// InitalPositionInStreamToShardIteratorType converts an InitialPositionInStream value
+// InitialPositionInStreamToShardIteratorType converts an InitialPositionInStream value
 // to the corresponding Kinesis ShardIteratorType string ("LATEST", "TRIM_HORIZON", or "AT_TIMESTAMP").
-func InitalPositionInStreamToShardIteratorType(pos InitialPositionInStream) *string {
+func InitialPositionInStreamToShardIteratorType(pos InitialPositionInStream) *string {
 	return positionMap[pos]
 }
 

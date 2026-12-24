@@ -110,7 +110,7 @@ func idsOf(shards []*par.ShardStatus) []string {
 func startOf(t *testing.T, w *Worker, id string) types.ShardIteratorType {
 	t.Helper()
 	shard := w.shardStatus[id]
-	sc, ok := w.newShardConsumer(shard, w.currentLineage().startsAtTrimHorizon(t.Context(), shard)).(*PollingShardConsumer)
+	sc, ok := w.newShardConsumer(shard, w.currentLineage().startsAtTrimHorizon(t.Context(), shard)).(*pollingShardConsumer)
 	require.True(t, ok)
 	position, err := sc.getStartingPosition(t.Context())
 	require.NoError(t, err)
@@ -488,7 +488,7 @@ func TestFanOutConsumer_StartsAChildAtTrimHorizon(t *testing.T) {
 	w, _ := newLineageWorker(config.LATEST, nil, open("a", "p"))
 	w.kclConfig.EnableEnhancedFanOutConsumer = true
 	for startAtTrimHorizon, want := range map[bool]types.ShardIteratorType{true: trimHorizon, false: latest} {
-		sc, ok := w.newShardConsumer(w.shardStatus["a"], startAtTrimHorizon).(*FanOutShardConsumer)
+		sc, ok := w.newShardConsumer(w.shardStatus["a"], startAtTrimHorizon).(*fanOutShardConsumer)
 		require.True(t, ok)
 		position, err := sc.getStartingPosition(t.Context())
 		require.NoError(t, err)

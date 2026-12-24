@@ -63,10 +63,10 @@ var (
 	errStreamEnded   = errors.New("the event stream ended without delivering an event")
 )
 
-// FanOutShardConsumer is  responsible for consuming data records of a (specified) shard.
-// Note: FanOutShardConsumer only deal with one shard.
+// fanOutShardConsumer is  responsible for consuming data records of a (specified) shard.
+// Note: fanOutShardConsumer only deal with one shard.
 // For more info see: https://docs.aws.amazon.com/streams/latest/dev/enhanced-consumers.html
-type FanOutShardConsumer struct {
+type fanOutShardConsumer struct {
 	commonShardConsumer
 	consumerARN string
 	consumerID  string
@@ -82,7 +82,7 @@ type FanOutShardConsumer struct {
 //
 // The lease is renewed in a separate goroutine, so a slow ProcessRecords
 // doesn't lose the shard. The record processor is only called from this one.
-func (sc *FanOutShardConsumer) getRecords(ctx, stopping context.Context) error {
+func (sc *fanOutShardConsumer) getRecords(ctx, stopping context.Context) error {
 	renewing, stopRenewing := context.WithCancel(ctx)
 	var renewal sync.WaitGroup
 	defer func() {
@@ -229,7 +229,7 @@ func (sc *FanOutShardConsumer) getRecords(ctx, stopping context.Context) error {
 // LeaseRefreshPeriodMillis before it expires. With lease stealing it waits at
 // most LeaseRefreshWaitTime, like the polling consumer, since a renewal is how
 // the owner notices that another worker has claimed the shard.
-func (sc *FanOutShardConsumer) nextLeaseRefresh() time.Duration {
+func (sc *fanOutShardConsumer) nextLeaseRefresh() time.Duration {
 	wait := time.Until(sc.shard.GetLeaseTimeout().Add(-time.Duration(sc.kclConfig.LeaseRefreshPeriodMillis) * time.Millisecond))
 	if sc.kclConfig.EnableLeaseStealing {
 		wait = min(wait, time.Duration(sc.kclConfig.LeaseRefreshWaitTime)*time.Millisecond)
@@ -242,7 +242,7 @@ func (sc *FanOutShardConsumer) nextLeaseRefresh() time.Duration {
 // more, and returns why. A renewal in progress is only cut off when ctx is
 // cancelled: one that was cut off may still be applied, after the lease has been
 // released.
-func (sc *FanOutShardConsumer) renewLease(ctx, renewing context.Context) error {
+func (sc *fanOutShardConsumer) renewLease(ctx, renewing context.Context) error {
 	next := sc.nextLeaseRefresh()
 	for {
 		if !sleep(renewing, next) {
@@ -258,10 +258,10 @@ func (sc *FanOutShardConsumer) renewLease(ctx, renewing context.Context) error {
 // refreshLease renews the lease once. It returns how long to wait before the
 // next renewal, or an error when the consumer must stop. A failure that can be
 // retried while the lease is still held is not returned.
-func (sc *FanOutShardConsumer) refreshLease(ctx context.Context) (next time.Duration, err error) {
+func (sc *fanOutShardConsumer) refreshLease(ctx context.Context) (next time.Duration, err error) {
 	log := sc.kclConfig.Logger
 	log.Debugf("Refreshing lease on shard: %s for worker: %s", sc.shard.ID, sc.consumerID)
-	err = sc.checkpointer.GetLease(ctx, sc.shard, sc.consumerID)
+	err = sc.renewHeldLease(ctx, sc.consumerID)
 	if err == nil {
 		// log metric for renewed lease for worker
 		sc.mService.LeaseRenewed(sc.shard.ID)
@@ -294,7 +294,7 @@ func leaseEndError(err error) error {
 	return err
 }
 
-func (sc *FanOutShardConsumer) subscribeToShard(ctx context.Context, position *types.StartingPosition) (*kinesis.SubscribeToShardOutput, error) {
+func (sc *fanOutShardConsumer) subscribeToShard(ctx context.Context, position *types.StartingPosition) (*kinesis.SubscribeToShardOutput, error) {
 	return sc.kc.SubscribeToShard(ctx, &kinesis.SubscribeToShardInput{
 		ConsumerARN:      &sc.consumerARN,
 		ShardId:          &sc.shard.ID,
@@ -306,7 +306,7 @@ func (sc *FanOutShardConsumer) subscribeToShard(ctx context.Context, position *t
 // streams that make it up: Kinesis ends a stream after 5 minutes, and the next
 // one starts where the last one got to. At most one stream is open at a time.
 type shardSubscription struct {
-	sc *FanOutShardConsumer
+	sc *fanOutShardConsumer
 	// stream is the open event stream, nil between subscriptions.
 	stream *kinesis.SubscribeToShardEventStream
 	// position is where the next stream starts. Until the first event it is

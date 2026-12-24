@@ -103,8 +103,9 @@ kclConfig := cfg.NewKinesisClientLibConfig("my-app", "my-stream", "us-east-1", "
 - An encrypted stream needs a customer managed KMS key that your role may use for `kms:Decrypt`.
 - The lease table and the CloudWatch metrics stay in your account.
 
-With an ARN, the AWS SDK sends requests to endpoints of the stream's account, such as
-`123456789012.data-kinesis.us-east-1.amazonaws.com`: allow them where outgoing traffic is restricted.
+With an ARN, the AWS SDK sends requests to endpoints of the stream's account. Where outgoing traffic is restricted,
+allow `123456789012.control-kinesis.us-east-1.amazonaws.com`, `123456789012.data-kinesis.us-east-1.amazonaws.com` and
+the general `kinesis.us-east-1.amazonaws.com`, which still lists the shards of large streams.
 
 ## Checkpointer Backends
 
@@ -314,8 +315,10 @@ func (p *myProcessor) ProcessRecords(input *kc.ProcessRecordsInput) error {
 | `worker.Shutdown()` | `err := worker.Shutdown(ctx)`; with `context.Background()` it waits without a limit, as before |
 | `RemoveLeaseOwner(shardID)` and the other `Checkpointer` methods | The same with a context as the first parameter; this matters if you call them or implement your own checkpointer |
 | `TaskBackoffTimeMillis`, `WithTaskBackoffTimeMillis`, `ValidateSequenceNumberBeforeCheckpointing`, `SkipShardSyncAtWorkerInitializationIfLeasesExist`, `CleanupTerminatedShardsBeforeExpiry`, `checkpoint.ErrShardNotAssigned` | Removed: delete them, they never had an effect |
+| `config.InitalPositionInStreamToShardIteratorType` | `config.InitialPositionInStreamToShardIteratorType` |
 
-Record processors compile unchanged. If you come from 0.9.0 or older, also read the upgrade notes of
+Record processors compile unchanged. When their unit tests build a `ProcessRecordsInput` themselves, `Context` is `nil`
+unless they set it. If you come from 0.9.0 or older, also read the upgrade notes of
 [0.9.1 and 0.10.0](CHANGELOG.md): record processors must checkpoint `nil` on `TERMINATE`, or the child shards are
 never read.
 

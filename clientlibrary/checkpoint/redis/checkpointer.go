@@ -292,12 +292,16 @@ func (c *RedisCheckpoint) FetchCheckpoint(ctx context.Context, shard *par.ShardS
 // RemoveLeaseInfo removes all lease info for a shard (shard no longer exists).
 func (c *RedisCheckpoint) RemoveLeaseInfo(ctx context.Context, shardID string) error {
 	if err := c.client.Del(ctx, c.shardKey(shardID)).Err(); err != nil {
-		c.log.Errorf("Error in removing lease info for shard: %s, Error: %+v", shardID, err)
+		if ctx.Err() == nil {
+			c.log.Errorf("Error in removing lease info for shard: %s, Error: %+v", shardID, err)
+		}
 		return err
 	}
 
 	if err := c.client.SRem(ctx, c.registryKey(), shardID).Err(); err != nil {
-		c.log.Errorf("Error removing shard from registry: %s, Error: %+v", shardID, err)
+		if ctx.Err() == nil {
+			c.log.Errorf("Error removing shard from registry: %s, Error: %+v", shardID, err)
+		}
 		return err
 	}
 

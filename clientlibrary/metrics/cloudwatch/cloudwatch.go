@@ -31,12 +31,14 @@ package cloudwatch
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	cwatch "github.com/aws/aws-sdk-go-v2/service/cloudwatch"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/ODudek/go-kcl/logger"
 )
@@ -149,6 +151,9 @@ func (cw *MonitoringService) eventloop() {
 	}
 }
 
+// flushShard sends the metrics of one shard. It returns false when CloudWatch
+// couldn't be reached: the other shards would only wait as long, one after
+// another, and hold up a shutdown.
 func (cw *MonitoringService) flushShard(shard string, metric *cloudWatchMetrics) bool {
 	metric.Lock()
 	defaultDimensions := []types.Dimension{
@@ -271,7 +276,8 @@ func (cw *MonitoringService) flushShard(shard string, metric *cloudWatchMetrics)
 	}
 
 	metric.Unlock()
-	return true
+	var response *smithyhttp.ResponseError
+	return err == nil || errors.As(err, &response) && response.HTTPStatusCode() != 0
 }
 
 func (cw *MonitoringService) flush() error {

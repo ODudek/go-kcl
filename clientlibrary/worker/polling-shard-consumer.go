@@ -55,9 +55,9 @@ var (
 	errMaxBytesExceeded = errors.New("error GetRecords max bytes for call period exceeded")
 )
 
-// PollingShardConsumer is responsible for polling data records from a (specified) shard.
-// Note: PollingShardConsumer only deal with one shard.
-type PollingShardConsumer struct {
+// pollingShardConsumer is responsible for polling data records from a (specified) shard.
+// Note: pollingShardConsumer only deal with one shard.
+type pollingShardConsumer struct {
 	commonShardConsumer
 	streamName    string
 	consumerID    string
@@ -69,7 +69,7 @@ type PollingShardConsumer struct {
 	bytesRead     int
 }
 
-func (sc *PollingShardConsumer) getShardIterator(ctx context.Context) (*string, error) {
+func (sc *pollingShardConsumer) getShardIterator(ctx context.Context) (*string, error) {
 	startPosition, err := sc.getStartingPosition(ctx)
 	if err != nil {
 		return nil, err
@@ -93,7 +93,7 @@ func (sc *PollingShardConsumer) getShardIterator(ctx context.Context) (*string, 
 
 // getRecords continuously poll one shard for data record
 // Precondition: it currently has the lease on the shard.
-func (sc *PollingShardConsumer) getRecords(ctx, stopping context.Context) error {
+func (sc *pollingShardConsumer) getRecords(ctx, stopping context.Context) error {
 	renewing, stopRenewing := context.WithCancel(ctx)
 	var renewal sync.WaitGroup
 	defer func() {
@@ -308,11 +308,11 @@ func (sc *PollingShardConsumer) getRecords(ctx, stopping context.Context) error 
 }
 
 // untilASecondAfter returns how long until a second has passed since t.
-func (sc *PollingShardConsumer) untilASecondAfter(t time.Time) time.Duration {
+func (sc *pollingShardConsumer) untilASecondAfter(t time.Time) time.Duration {
 	return time.Second - time.Since(t)
 }
 
-func (sc *PollingShardConsumer) checkCoolOffPeriod() (int, error) {
+func (sc *pollingShardConsumer) checkCoolOffPeriod() (int, error) {
 	// Each shard can support up to a maximum total data read rate of 2 MB per second via GetRecords.
 	// If a call to GetRecords returns 10 MB, subsequent calls made within the next 5 seconds throw an exception.
 	// ref: https://docs.aws.amazon.com/streams/latest/dev/service-sizes-and-limits.html
@@ -338,7 +338,7 @@ func (sc *PollingShardConsumer) checkCoolOffPeriod() (int, error) {
 	return 0, nil
 }
 
-func (sc *PollingShardConsumer) callGetRecordsAPI(ctx context.Context, gri *kinesis.GetRecordsInput) (*kinesis.GetRecordsOutput, int, error) {
+func (sc *pollingShardConsumer) callGetRecordsAPI(ctx context.Context, gri *kinesis.GetRecordsInput) (*kinesis.GetRecordsOutput, int, error) {
 	if sc.bytesRead != 0 {
 		coolDownPeriod, err := sc.checkCoolOffPeriod()
 		if err != nil {
@@ -375,9 +375,9 @@ func (sc *PollingShardConsumer) callGetRecordsAPI(ctx context.Context, gri *kine
 
 // renewLease renews the lease every LeaseRefreshWaitTime until renewing is
 // cancelled (it then returns nil), or until the lease can't be renewed any more,
-// and returns why. A renewal in progress is only cut off when ctx is cancelled:
-// one that was cut off may still be applied, after the lease has been released.
-func (sc *PollingShardConsumer) renewLease(ctx, renewing context.Context) error {
+// and returns why. A renewal in progress is only cut off when ctx is cancelled
+// or the lease has expired: one that was cut off may still be applied, after the lease has been released.
+func (sc *pollingShardConsumer) renewLease(ctx, renewing context.Context) error {
 	log := sc.kclConfig.Logger
 	renewDuration := time.Duration(sc.kclConfig.LeaseRefreshWaitTime) * time.Millisecond
 	for {
@@ -385,7 +385,7 @@ func (sc *PollingShardConsumer) renewLease(ctx, renewing context.Context) error 
 		select {
 		case <-timer.C:
 			log.Debugf("Refreshing lease on shard: %s for worker: %s", sc.shard.ID, sc.consumerID)
-			err := sc.checkpointer.GetLease(ctx, sc.shard, sc.consumerID)
+			err := sc.renewHeldLease(ctx, sc.consumerID)
 			if err != nil {
 				if isShardClaimed(err) {
 					// Expected with lease stealing: getRecords hands the shard over.
