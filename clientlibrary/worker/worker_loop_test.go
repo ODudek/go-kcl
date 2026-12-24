@@ -132,8 +132,8 @@ func TestAcquireLeases_SkipsClosedShards(t *testing.T) {
 func TestNextLoopDelayMillis_FirstIterationIsImmediate(t *testing.T) {
 	cfg := config.NewKinesisClientLibConfig("app", "stream", "us-east-1", "worker-1")
 
-	assert.Equal(t, 0, nextLoopDelayMillis(cfg, true, false))
-	assert.Equal(t, 0, nextLoopDelayMillis(cfg, true, true))
+	assert.Equal(t, 0, nextLoopDelayMillis(cfg, true, false, false))
+	assert.Equal(t, 0, nextLoopDelayMillis(cfg, true, true, false))
 }
 
 func TestNextLoopDelayMillis_AfterAcquiringALeaseUsesTheAcquisitionInterval(t *testing.T) {
@@ -142,7 +142,7 @@ func TestNextLoopDelayMillis_AfterAcquiringALeaseUsesTheAcquisitionInterval(t *t
 		WithLeaseAcquisitionIntervalMillis(2000)
 
 	for i := 0; i < 200; i++ {
-		d := nextLoopDelayMillis(cfg, false, true)
+		d := nextLoopDelayMillis(cfg, false, true, false)
 		require.GreaterOrEqual(t, d, 1000)
 		require.Less(t, d, 3000)
 	}
@@ -154,7 +154,7 @@ func TestNextLoopDelayMillis_IdleIterationUsesTheShardSyncInterval(t *testing.T)
 		WithLeaseAcquisitionIntervalMillis(2000)
 
 	for i := 0; i < 200; i++ {
-		d := nextLoopDelayMillis(cfg, false, false)
+		d := nextLoopDelayMillis(cfg, false, false, false)
 		require.GreaterOrEqual(t, d, 30000)
 		require.Less(t, d, 90000)
 	}

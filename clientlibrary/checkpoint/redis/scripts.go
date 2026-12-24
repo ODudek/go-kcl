@@ -52,16 +52,8 @@ local assignedTo = current['AssignedTo']
 local leaseTimeout = current['LeaseTimeout']
 
 if assignedTo and assignedTo ~= '' and leaseTimeout and leaseTimeout ~= '' then
-  if assignedTo ~= newAssignTo then
-    if enableStealing then
-      if sortableTime(nowUTC) < sortableTime(leaseTimeout) and not isClaimExpired then
-        return 'LEASE_NOT_ACQUIRED:current lease timeout not yet expired'
-      end
-    else
-      if sortableTime(nowUTC) < sortableTime(leaseTimeout) then
-        return 'LEASE_NOT_ACQUIRED:current lease timeout not yet expired'
-      end
-    end
+  if assignedTo ~= newAssignTo and sortableTime(nowUTC) < sortableTime(leaseTimeout) then
+    return 'LEASE_NOT_ACQUIRED:current lease timeout not yet expired'
   end
 end
 

@@ -164,14 +164,8 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 			return err
 		}
 
-		if checkpointer.kclConfig.EnableLeaseStealing {
-			if time.Now().UTC().Before(currentLeaseTimeout) && assignedTo != newAssignTo && !isClaimRequestExpired {
-				return chk.ErrLeaseNotAcquired{Cause: "current lease timeout not yet expired"}
-			}
-		} else {
-			if time.Now().UTC().Before(currentLeaseTimeout) && assignedTo != newAssignTo {
-				return chk.ErrLeaseNotAcquired{Cause: "current lease timeout not yet expired"}
-			}
+		if time.Now().UTC().Before(currentLeaseTimeout) && assignedTo != newAssignTo {
+			return chk.ErrLeaseNotAcquired{Cause: "current lease timeout not yet expired"}
 		}
 
 		if renewing {

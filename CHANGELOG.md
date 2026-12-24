@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-24
+
+### Upgrade notes
+
+- **With `LATEST`, a child shard without a checkpoint may be read again once after upgrading.** It now starts at `TRIM_HORIZON` when the lease table has a row for one of its ancestors, so a child that was being read but never checkpointed is replayed from its beginning: duplicates, not loss.
+- **Record processors must checkpoint `nil` on `TERMINATE`**, as the `Shutdown` docs already say. A child is leased only once each of its parents is stored as `SHARD_END`, or has left the stream.
+- **Mixed versions during a rolling upgrade.** Older workers still start child shards too early and delete a trimmed parent's row at once. The guarantees below hold once every worker runs 0.9.1.
+- **If an application is still catching up after its very first start on 0.9.0 with `TRIM_HORIZON`, upgrade once all closed shards have been leased.** 0.9.0 could lease a child before its closed parent; such a parent without a row in the lease table is now taken for history if the child has one.
+
+### Fixed
+
+- **Records of a child shard are no longer lost after a split or a merge.** A child without a checkpoint started at `InitialPositionInStream`, `LATEST` by default, so everything written to it before the worker first read it was skipped. With `LATEST`, it now starts at `TRIM_HORIZON` if the application has read one of its ancestors (known as far back as the parent of the oldest listed one). `TRIM_HORIZON` and `AT_TIMESTAMP` are unchanged.
+- **A new `LATEST` application on a stream that was resharded earlier doesn't lease the shards that were already closed**, and starts their open children at `LATEST`: their records are history from before it started. It stays history when `InitialPositionInStream` is changed later.
+- **A child shard is read only after its parents have been read to the end.** A parent with no checkpoint yet was taken for one deleted by Kinesis, so the child was started at once and records with the same partition key could be processed out of order. After a merge only one of the two parents was waited for; `ShardStatus` gets `AdjacentParentShardId`.
+- **No lease is held while waiting for a parent.** The child's consumer held its lease without renewing it, so it expired and another worker could take it, and both could read the shard. The worker now leases a child only when its parents are done, so a worker at `MaxLeasesForWorker` can't be stuck on one either. Children waiting for a parent don't count towards the lease share or hold up lease stealing.
+- A parent that left the stream with an unfinished checkpoint (the application was down for longer than the retention period) no longer blocks its children forever.
+- The lease row of a shard that has left the stream is kept until its children have a checkpoint, since it is what makes them start at `TRIM_HORIZON`. A removal that fails is retried at the next shard sync; it used to be tried once.
+- **With lease stealing, a worker no longer takes a live lease from another one after a long downtime.** When every lease had expired more than `LeaseStealingClaimTimeoutMillis` ago (2 minutes by default), workers starting together took shards from each other that had just been leased, and both read them until the next lease renewal.
+- `PrepareCheckpoint` works. It ignored its argument and returned a checkpointer whose `Checkpoint` panicked. The prepared checkpoint is held in memory only, not stored in the lease table as the Java KCL does.
+- A checkpoint that couldn't be stored is taken back from memory. A failed `Checkpoint(nil)` on a shard that had never been checkpointed made the worker treat the shard as finished and never lease it again.
+
+### Changed
+
+- `ParentShardPollIntervalMillis` is how often a worker syncs shards and leases while a child shard waits for a parent (with [-50%, +50%] jitter): one `ListShards` call, and one lease read per shard it doesn't consume. When the worker itself finishes the parent, it leases the children at once.
+- Overlapping `Checkpoint` calls on one shard wait for each other.
+
 ## [0.9.0] - 2026-12-01
 
 ### Added

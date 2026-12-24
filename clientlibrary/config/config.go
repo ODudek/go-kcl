@@ -74,8 +74,8 @@ const (
 	DefaultDontCallProcessRecordsForEmptyRecordList = false
 
 	// DefaultParentShardPollIntervalMillis Interval in milliseconds between polling to check for parent shard completion.
-	// Polling frequently will take up more DynamoDB IOPS (when there are leases for shards waiting on
-	// completion of parent shards).
+	// Polling frequently will take up more DynamoDB IOPS and Kinesis ListShards calls (while there are shards
+	// waiting on completion of parent shards).
 	DefaultParentShardPollIntervalMillis = 10000
 
 	// DefaultShardSyncIntervalMillis Shard sync interval in milliseconds - e.g. wait for this long between shard sync tasks.
@@ -227,7 +227,12 @@ type (
 		// GetRecords returned an empty record list.
 		CallProcessRecordsEvenForEmptyRecordList bool
 
-		// ParentShardPollIntervalMillis Wait for this long between polls to check if parent shards are done
+		// ParentShardPollIntervalMillis The number of milliseconds (with [-50%, +50%] jitter) to wait before the
+		// next shard sync while a child shard waits for its parent shards, if that is shorter than
+		// ShardSyncIntervalMillis. After a split or a merge, a child shard is leased only once its parents have been
+		// processed to the end. The wait matters when another worker processes the parent: a worker that
+		// finishes a parent itself syncs the shards at once. Each sync calls ListShards and reads the lease
+		// of every shard the worker doesn't consume.
 		ParentShardPollIntervalMillis int
 
 		// ShardSyncIntervalMillis Time between tasks to sync leases and Kinesis shards

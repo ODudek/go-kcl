@@ -210,6 +210,30 @@ func TestGetLeaseShardClaimed(t *testing.T) {
 	}
 }
 
+// After a long downtime every lease is older than the claim timeout. A worker
+// that read this one before another worker took it must not take it over.
+func TestGetLeaseLeavesALiveLeaseAloneWhateverItsOwnView(t *testing.T) {
+	kclConfig := cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "abc").WithLeaseStealing(true)
+	svc := &mockDynamoDB{
+		tableExist: true,
+		item: map[string]types.AttributeValue{
+			chk.LeaseOwnerKey:   &types.AttributeValueMemberS{Value: "worker-1"},
+			chk.LeaseTimeoutKey: &types.AttributeValueMemberS{Value: time.Now().Add(5 * time.Second).UTC().Format(time.RFC3339Nano)},
+		},
+	}
+	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
+	_ = checkpoint.Init()
+
+	err := checkpoint.GetLease(&par.ShardStatus{
+		ID:           "0001",
+		LeaseTimeout: time.Now().Add(-3 * time.Minute).UTC(),
+		Mux:          &sync.RWMutex{},
+	}, "worker-2")
+
+	assert.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
+	assert.Equal(t, "worker-1", svc.item[chk.LeaseOwnerKey].(*types.AttributeValueMemberS).Value)
+}
+
 func TestGetLeaseClaimRequestExpiredOwner(t *testing.T) {
 	kclConfig := cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "abc").
 		WithInitialPositionInStream(cfg.LATEST).
