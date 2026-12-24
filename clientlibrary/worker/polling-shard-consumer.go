@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -95,9 +96,13 @@ func (sc *PollingShardConsumer) getShardIterator(ctx context.Context) (*string, 
 // Precondition: it currently has the lease on the shard.
 func (sc *PollingShardConsumer) getRecords() error {
 	ctx, cancelFunc := context.WithCancel(context.Background())
+	var renewal sync.WaitGroup
 	defer func() {
-		// cancel renewLease()
+		// cancel renewLease() and wait for a renewal in progress: finishing
+		// after the release, it would lease the shard again with nobody
+		// consuming it.
 		cancelFunc()
+		renewal.Wait()
 		sc.releaseLease(sc.shard.ID)
 	}()
 
@@ -148,10 +153,10 @@ func (sc *PollingShardConsumer) getRecords() error {
 
 	// starting async lease renewal thread; a renewal failure cancels reads
 	leaseRenewalErrChan := make(chan error, 1)
-	go func() {
+	renewal.Go(func() {
 		leaseRenewalErrChan <- sc.renewLease(ctx)
 		stopReads()
-	}()
+	})
 	// WithMaxRecords enforces the Kinesis range; the field can also be set
 	// directly, or left unset in a hand-built config.
 	maxRecords := sc.kclConfig.MaxRecords
