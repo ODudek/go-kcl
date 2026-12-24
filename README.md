@@ -37,7 +37,7 @@ KDS Java API libraries.
 
 ## Building a Worker
 
-A worker needs a Kinesis client and a checkpointer, both set explicitly; `Start` returns
+A worker needs a Kinesis client and a checkpointer, both set explicitly; `Run` and `Start` return
 `worker.ErrNoKinesisClient` or `worker.ErrNoCheckpointer` when one is missing. The library does not build AWS
 clients itself, so an application links only the AWS packages it uses.
 
@@ -64,6 +64,48 @@ worker := wk.NewWorker(factory, kclConfig).
 ```
 
 `awsclients` links `aws-sdk-go-v2/config` and its credential providers; skip it if you already build AWS clients.
+
+### Running it
+
+`Run` consumes the stream until its context is cancelled, then shuts down gracefully: the batches in progress are
+finished, `Shutdown(REQUESTED)` is called on the record processors and the leases are released.
+
+```go
+ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+defer stop()
+
+if err := worker.Run(ctx); err != nil {
+    log.Fatal(err)
+}
+```
+
+The shutdown may take up to `ShutdownGraceMillis` (`WithShutdownGraceMillis`, 20 seconds by default); keep it below
+the time your platform gives a process between `SIGTERM` and `SIGKILL`. After that `Run` returns an error, and the
+shards still being processed become available to other workers when their leases expire. Pass `input.Context` to the
+I/O your record processor does, so that it ends when the time is up or the lease is lost. `Start(ctx)` and
+`Shutdown(ctx)` do the same in two steps.
+
+### A stream in another AWS account
+
+Identify the stream by its ARN. Its region and name must be those of the configuration:
+
+```go
+kclConfig := cfg.NewKinesisClientLibConfig("my-app", "my-stream", "us-east-1", "worker-1").
+    WithStreamARN("arn:aws:kinesis:us-east-1:123456789012:stream/my-stream")
+```
+
+- The owner of the stream attaches a [resource-based policy](https://docs.aws.amazon.com/streams/latest/dev/controlling-access.html)
+  to it that allows your IAM role `kinesis:ListShards`, `kinesis:GetShardIterator` and `kinesis:GetRecords`. The role's
+  own policy must allow the same: across accounts, both are needed.
+- For enhanced fan-out, the owner also registers the consumer, since that can't be done across accounts, and allows
+  `kinesis:ListShards` on the stream and `kinesis:SubscribeToShard` on the consumer. Pass the consumer's ARN with
+  `WithEnhancedFanOutConsumerARN`.
+- An encrypted stream needs a customer managed KMS key that your role may use for `kms:Decrypt`.
+- The lease table and the CloudWatch metrics stay in your account.
+
+With an ARN, the AWS SDK sends requests to endpoints of the stream's account. Where outgoing traffic is restricted,
+allow `123456789012.control-kinesis.us-east-1.amazonaws.com`, `123456789012.data-kinesis.us-east-1.amazonaws.com` and
+the general `kinesis.us-east-1.amazonaws.com`, which still lists the shards of large streams.
 
 ## Checkpointer Backends
 
@@ -263,6 +305,22 @@ func (p *myProcessor) ProcessRecords(input *kc.ProcessRecordsInput) error {
 ```
 
 > **Note:** Records before the failed one that were already processed will be retried on the next attempt. Make your processor idempotent (e.g. use conditional writes).
+
+## Migrating to 1.0
+
+| Before | Now |
+|---|---|
+| `worker.Start()`, wait for a signal, `worker.Shutdown()` | `worker.Run(ctx)`, see [Running it](#running-it) |
+| `worker.Start()` | `worker.Start(ctx)`; the context bounds the initialization only |
+| `worker.Shutdown()` | `err := worker.Shutdown(ctx)`; with `context.Background()` it waits without a limit, as before |
+| `RemoveLeaseOwner(shardID)` and the other `Checkpointer` methods | The same with a context as the first parameter; this matters if you call them or implement your own checkpointer |
+| `TaskBackoffTimeMillis`, `WithTaskBackoffTimeMillis`, `ValidateSequenceNumberBeforeCheckpointing`, `SkipShardSyncAtWorkerInitializationIfLeasesExist`, `CleanupTerminatedShardsBeforeExpiry`, `checkpoint.ErrShardNotAssigned` | Removed: delete them, they never had an effect |
+| `config.InitalPositionInStreamToShardIteratorType` | `config.InitialPositionInStreamToShardIteratorType` |
+
+Record processors compile unchanged. When their unit tests build a `ProcessRecordsInput` themselves, `Context` is `nil`
+unless they set it. If you come from 0.9.0 or older, also read the upgrade notes of
+[0.9.1 and 0.10.0](CHANGELOG.md): record processors must checkpoint `nil` on `TERMINATE`, or the child shards are
+never read.
 
 ## Migrating to 0.6
 

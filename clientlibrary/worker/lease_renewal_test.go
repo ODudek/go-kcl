@@ -29,7 +29,7 @@ type renewalCheckpointer struct {
 	calls int
 }
 
-func (c *renewalCheckpointer) GetLease(s *par.ShardStatus, _ string) error {
+func (c *renewalCheckpointer) GetLease(ctx context.Context, s *par.ShardStatus, _ string) error {
 	c.calls++
 	if c.calls <= len(c.errs) {
 		return c.errs[c.calls-1]
@@ -38,12 +38,12 @@ func (c *renewalCheckpointer) GetLease(s *par.ShardStatus, _ string) error {
 	return nil
 }
 
-func newRenewingConsumer(cp chk.Checkpointer, leaseTimeout time.Time) *PollingShardConsumer {
+func newRenewingConsumer(cp chk.Checkpointer, leaseTimeout time.Time) *pollingShardConsumer {
 	shard := &par.ShardStatus{ID: "s1", Mux: &sync.RWMutex{}}
 	shard.SetLeaseTimeout(leaseTimeout)
 	cfg := config.NewKinesisClientLibConfig("app", "stream", "us-east-1", "worker-1").
 		WithLeaseRefreshWaitTime(10)
-	return &PollingShardConsumer{
+	return &pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard:        shard,
 			checkpointer: cp,
@@ -64,7 +64,7 @@ func TestRenewLease_RetriesTransientErrorsWhileTheLeaseIsHeld(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
-	require.NoError(t, sc.renewLease(ctx))
+	require.NoError(t, sc.renewLease(ctx, ctx))
 	assert.Greater(t, cp.calls, 2, "renewal goes on after the failed attempts")
 }
 
@@ -74,7 +74,7 @@ func TestRenewLease_GivesUpWhenTheLeaseExpiresBeforeTheNextAttempt(t *testing.T)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	assert.ErrorIs(t, sc.renewLease(ctx), errStoreTimeout)
+	assert.ErrorIs(t, sc.renewLease(ctx, ctx), errStoreTimeout)
 	assert.Equal(t, 1, cp.calls)
 }
 
@@ -88,7 +88,7 @@ func TestRenewLease_LogsThroughTheConfiguredLogger(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	_ = sc.renewLease(ctx)
+	_ = sc.renewLease(ctx, ctx)
 
 	assert.Contains(t, buf.String(), `"level":"ERROR","msg":"Error in refreshing lease on shard: s1`)
 }
@@ -104,7 +104,7 @@ func TestRenewLease_StopsAtOnceWhenTheLeaseIsLost(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 
-			assert.Equal(t, lost, sc.renewLease(ctx))
+			assert.Equal(t, lost, sc.renewLease(ctx, ctx))
 			assert.Equal(t, 1, cp.calls)
 		})
 	}

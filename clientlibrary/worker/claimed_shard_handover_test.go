@@ -38,7 +38,7 @@ type handOverCheckpointer struct {
 	released    bool
 }
 
-func (c *handOverCheckpointer) GetLease(s *par.ShardStatus, _ string) error {
+func (c *handOverCheckpointer) GetLease(ctx context.Context, s *par.ShardStatus, _ string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.renewals++
@@ -49,7 +49,7 @@ func (c *handOverCheckpointer) GetLease(s *par.ShardStatus, _ string) error {
 	return nil
 }
 
-func (c *handOverCheckpointer) CheckpointSequence(s *par.ShardStatus) error {
+func (c *handOverCheckpointer) CheckpointSequence(ctx context.Context, s *par.ShardStatus) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.released {
@@ -59,7 +59,7 @@ func (c *handOverCheckpointer) CheckpointSequence(s *par.ShardStatus) error {
 	return nil
 }
 
-func (c *handOverCheckpointer) RemoveLeaseOwner(string) error {
+func (c *handOverCheckpointer) RemoveLeaseOwner(context.Context, string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.released = true
@@ -147,10 +147,11 @@ func handOverShard() *par.ShardStatus {
 func TestPollingConsumer_HandsAClaimedShardOverGracefully(t *testing.T) {
 	cp := &handOverCheckpointer{}
 	rp := &shutdownProcessor{processed: make(chan struct{})}
-	stop := make(chan struct{})
+	stopping, stop := context.WithCancel(context.Background())
+	defer stop()
 	var logs bytes.Buffer
 	cfg := handOverConfig().WithLogger(logger.NewSlogLogger(slog.New(slog.NewJSONHandler(&logs, nil))))
-	sc := &PollingShardConsumer{
+	sc := &pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard:           handOverShard(),
 			kc:              &recordsKinesis{},
@@ -159,17 +160,15 @@ func TestPollingConsumer_HandsAClaimedShardOverGracefully(t *testing.T) {
 			kclConfig:       cfg,
 			mService:        metrics.NoopMonitoringService{},
 		},
-		stop:       &stop,
 		consumerID: "worker-1",
 		mService:   metrics.NoopMonitoringService{},
 	}
 
 	done := make(chan error, 1)
-	go func() { done <- sc.getRecords() }()
+	go func() { done <- sc.getRecords(context.Background(), stopping) }()
 	select {
 	case <-rp.processed:
 	case <-time.After(5 * time.Second):
-		close(stop)
 		t.Fatal("no records were processed")
 	}
 	cp.claim()
@@ -178,7 +177,6 @@ func TestPollingConsumer_HandsAClaimedShardOverGracefully(t *testing.T) {
 	case err := <-done:
 		require.NoError(t, err, "a handover is not an error")
 	case <-time.After(5 * time.Second):
-		close(stop)
 		t.Fatal("getRecords did not hand the claimed shard over")
 	}
 
@@ -194,8 +192,8 @@ func TestPollingConsumer_HandsAClaimedShardOverGracefully(t *testing.T) {
 	assert.NotContains(t, logs.String(), `"level":"ERROR"`)
 }
 
-func newFanOutConsumer(cp chk.Checkpointer, rp kcl.IRecordProcessor, cfg *config.KinesisClientLibConfiguration) *FanOutShardConsumer {
-	return &FanOutShardConsumer{
+func newFanOutConsumer(cp chk.Checkpointer, rp kcl.IRecordProcessor, cfg *config.KinesisClientLibConfiguration) *fanOutShardConsumer {
+	return &fanOutShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard:           handOverShard(),
 			checkpointer:    cp,
@@ -232,10 +230,10 @@ func TestFanOutConsumer_HandsAClaimedShardOverGracefully(t *testing.T) {
 	cfg := handOverConfig().WithLogger(logger.NewSlogLogger(slog.New(slog.NewJSONHandler(&logs, nil))))
 	sc := newFanOutConsumer(cp, rp, cfg)
 
-	_, err := sc.refreshLease()
+	_, err := sc.refreshLease(t.Context())
 	require.True(t, isShardClaimed(err), "getRecords hands the shard over")
 	require.NoError(t, leaseEndError(err), "a handover is not an error")
-	sc.handOverClaimedShard(NewRecordProcessorCheckpoint(sc.shard, cp))
+	sc.handOverClaimedShard(t.Context(), NewRecordProcessorCheckpoint(t.Context(), sc.shard, cp))
 	assert.Equal(t, []kcl.ShutdownReason{kcl.ZOMBIE}, rp.reasons)
 	require.NoError(t, rp.err)
 	assert.Equal(t, []string{"seq-9"}, cp.checkpoints, "the checkpoint is made while the lease is still held")
@@ -248,7 +246,7 @@ func TestFanOutConsumer_RefreshLease(t *testing.T) {
 	t.Run("renewed", func(t *testing.T) {
 		rp := &shutdownProcessor{}
 		sc := newFanOutConsumer(&handOverCheckpointer{}, rp, cfg)
-		next, err := sc.refreshLease()
+		next, err := sc.refreshLease(t.Context())
 		require.NoError(t, err)
 		assert.Equal(t, 10*time.Millisecond, next)
 		assert.Empty(t, rp.reasons)
@@ -256,7 +254,7 @@ func TestFanOutConsumer_RefreshLease(t *testing.T) {
 	t.Run("transient error while the lease is held", func(t *testing.T) {
 		rp := &shutdownProcessor{}
 		sc := newFanOutConsumer(&renewalCheckpointer{errs: []error{errStoreTimeout}}, rp, cfg)
-		next, err := sc.refreshLease()
+		next, err := sc.refreshLease(t.Context())
 		require.NoError(t, err, "retried while the lease is held")
 		assert.Equal(t, 10*time.Millisecond, next)
 		assert.Empty(t, rp.reasons)
@@ -264,7 +262,7 @@ func TestFanOutConsumer_RefreshLease(t *testing.T) {
 	t.Run("lease taken", func(t *testing.T) {
 		rp := &shutdownProcessor{}
 		sc := newFanOutConsumer(&renewalCheckpointer{errs: []error{chk.ErrLeaseNotAcquired{Cause: "taken"}}}, rp, cfg)
-		_, err := sc.refreshLease()
+		_, err := sc.refreshLease(t.Context())
 		require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{}, "the consumer stops")
 		assert.False(t, isShardClaimed(err), "no handover once the lease has moved")
 		assert.NoError(t, leaseEndError(err), "a lease that moved is not a failure")
@@ -285,9 +283,9 @@ func TestHandOverClaimedShard_LateCheckpointIsRefused(t *testing.T) {
 	sc := newFanOutConsumer(cp, rp, handOverConfig())
 	sc.shard.SetLeaseTimeout(time.Now().Add(-time.Second))
 
-	_, err := sc.refreshLease()
+	_, err := sc.refreshLease(t.Context())
 	require.True(t, isShardClaimed(err), "the consumer stops and releases the lease")
-	sc.handOverClaimedShard(NewRecordProcessorCheckpoint(sc.shard, cp))
+	sc.handOverClaimedShard(t.Context(), NewRecordProcessorCheckpoint(t.Context(), sc.shard, cp))
 	assert.Equal(t, []kcl.ShutdownReason{kcl.ZOMBIE}, rp.reasons)
 	assert.ErrorAs(t, rp.err, &chk.ErrLeaseNotAcquired{})
 	assert.Empty(t, cp.checkpoints)
@@ -304,13 +302,13 @@ func TestAcquireLeases_DoesNotLogAClaimedShardAsAnError(t *testing.T) {
 	w, _ := newAcquireWorker(cfg, []string{"s1"}, nil, false)
 	w.checkpointer = &claimedCheckpointer{w.checkpointer.(*fakeCheckpointer)}
 
-	assert.Empty(t, w.acquireLeases())
+	assert.Empty(t, w.acquireLeases(t.Context(), t.Context()))
 	assert.NotContains(t, logs.String(), `"level":"ERROR"`)
 }
 
 type claimedCheckpointer struct{ *fakeCheckpointer }
 
-func (c *claimedCheckpointer) GetLease(*par.ShardStatus, string) error {
+func (c *claimedCheckpointer) GetLease(context.Context, *par.ShardStatus, string) error {
 	return errors.New(chk.ErrShardClaimed)
 }
 
@@ -348,19 +346,20 @@ func (k *throttledKinesis) GetRecords(_ context.Context, in *kinesis.GetRecordsI
 func TestPollingConsumer_HandsOverWhileThrottled(t *testing.T) {
 	cp := &handOverCheckpointer{}
 	rp := &shutdownProcessor{}
-	stop := make(chan struct{})
+	stopping, stop := context.WithCancel(context.Background())
+	defer stop()
 	kc := &throttledKinesis{}
 	cfg := handOverConfig().WithMaxRetryCount(1000)
-	sc := &PollingShardConsumer{
+	sc := &pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard: handOverShard(), kc: kc, checkpointer: cp, recordProcessor: rp,
 			kclConfig: cfg, mService: metrics.NoopMonitoringService{},
 		},
-		stop: &stop, consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
+		consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
 	}
 
 	done := make(chan error, 1)
-	go func() { done <- sc.getRecords() }()
+	go func() { done <- sc.getRecords(context.Background(), stopping) }()
 	waitForReads(t, kc.reads, 1) // throttled, and waiting about a second before its retry
 	claimed := time.Now()
 	cp.claim()
@@ -369,7 +368,6 @@ func TestPollingConsumer_HandsOverWhileThrottled(t *testing.T) {
 	case err := <-done:
 		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
-		close(stop)
 		t.Fatal("a throttled consumer did not hand the claimed shard over")
 	}
 	assert.Less(t, time.Since(claimed), 500*time.Millisecond, "the retry wait ends on the claim")
@@ -380,22 +378,23 @@ func TestPollingConsumer_HandsOverWhileThrottled(t *testing.T) {
 // its next read instead of retrying until the retries run out.
 func TestPollingConsumer_ShutsDownWhileThrottled(t *testing.T) {
 	rp := &shutdownProcessor{}
-	stop := make(chan struct{})
+	stopping, stop := context.WithCancel(context.Background())
+	defer stop()
 	kc := &throttledKinesis{}
 	cfg := handOverConfig().WithMaxRetryCount(1000)
-	sc := &PollingShardConsumer{
+	sc := &pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard: handOverShard(), kc: kc, checkpointer: &handOverCheckpointer{}, recordProcessor: rp,
 			kclConfig: cfg, mService: metrics.NoopMonitoringService{},
 		},
-		stop: &stop, consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
+		consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
 	}
 
 	done := make(chan error, 1)
-	go func() { done <- sc.getRecords() }()
+	go func() { done <- sc.getRecords(context.Background(), stopping) }()
 	waitForReads(t, kc.reads, 1) // throttled, and waiting about a second before its retry
 	stopped := time.Now()
-	close(stop)
+	stop()
 
 	select {
 	case err := <-done:
@@ -432,28 +431,29 @@ func (k *idleKinesis) reads() int {
 // between reads, both are handled within the test's timeout.
 func TestPollingConsumer_WaitsEndOnShutdownOrClaim(t *testing.T) {
 	for name, tc := range map[string]struct {
-		act  func(stop chan struct{}, cp *handOverCheckpointer)
+		act  func(stop func(), cp *handOverCheckpointer)
 		want kcl.ShutdownReason
 	}{
-		"shutdown": {func(stop chan struct{}, _ *handOverCheckpointer) { close(stop) }, kcl.REQUESTED},
-		"claim":    {func(_ chan struct{}, cp *handOverCheckpointer) { cp.claim() }, kcl.ZOMBIE},
+		"shutdown": {func(stop func(), _ *handOverCheckpointer) { stop() }, kcl.REQUESTED},
+		"claim":    {func(_ func(), cp *handOverCheckpointer) { cp.claim() }, kcl.ZOMBIE},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cp := &handOverCheckpointer{}
 			rp := &shutdownProcessor{}
-			stop := make(chan struct{})
+			stopping, stop := context.WithCancel(context.Background())
+			defer stop()
 			kc := &idleKinesis{}
 			cfg := handOverConfig().WithIdleTimeBetweenReadsInMillis(int(time.Hour / time.Millisecond))
-			sc := &PollingShardConsumer{
+			sc := &pollingShardConsumer{
 				commonShardConsumer: commonShardConsumer{
 					shard: handOverShard(), kc: kc, checkpointer: cp, recordProcessor: rp,
 					kclConfig: cfg, mService: metrics.NoopMonitoringService{},
 				},
-				stop: &stop, consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
+				consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
 			}
 
 			done := make(chan error, 1)
-			go func() { done <- sc.getRecords() }()
+			go func() { done <- sc.getRecords(context.Background(), stopping) }()
 			waitForReads(t, kc.reads, 1) // now in the hour-long wait
 			tc.act(stop, cp)
 
@@ -461,9 +461,6 @@ func TestPollingConsumer_WaitsEndOnShutdownOrClaim(t *testing.T) {
 			case err := <-done:
 				require.NoError(t, err)
 			case <-time.After(5 * time.Second):
-				if name == "claim" {
-					close(stop)
-				}
 				t.Fatal("the wait between reads was not interrupted")
 			}
 			assert.Equal(t, []kcl.ShutdownReason{tc.want}, rp.reasons)
@@ -478,18 +475,17 @@ func TestPollingConsumer_WaitsEndOnShutdownOrClaim(t *testing.T) {
 func TestPollingConsumer_ClampsMaxRecords(t *testing.T) {
 	for set, want := range map[int]int32{math.MaxInt: 10000, 0: 10000, -1: 10000, 500: 500} {
 		kc := &throttledKinesis{}
-		stop := make(chan struct{})
 		cfg := handOverConfig()
 		cfg.MaxRetryCount = 0 // give up after the first throttled read
 		cfg.MaxRecords = set
-		sc := &PollingShardConsumer{
+		sc := &pollingShardConsumer{
 			commonShardConsumer: commonShardConsumer{
 				shard: handOverShard(), kc: kc, checkpointer: &handOverCheckpointer{}, recordProcessor: &shutdownProcessor{},
 				kclConfig: cfg, mService: metrics.NoopMonitoringService{},
 			},
-			stop: &stop, consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
+			consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
 		}
-		_ = sc.getRecords() // gives up after the first throttled read
+		_ = sc.getRecords(t.Context(), t.Context()) // gives up after the first throttled read
 		require.NotEmpty(t, kc.limits)
 		assert.Equal(t, want, kc.limits[0], "MaxRecords %d", set)
 	}
@@ -531,27 +527,28 @@ func (k *blockingKinesis) reads() int {
 // on a shutdown or a claim, instead of holding up either until it returns.
 func TestPollingConsumer_CancelsAReadInProgress(t *testing.T) {
 	for name, tc := range map[string]struct {
-		act  func(stop chan struct{}, cp *handOverCheckpointer)
+		act  func(stop func(), cp *handOverCheckpointer)
 		want kcl.ShutdownReason
 	}{
-		"shutdown": {func(stop chan struct{}, _ *handOverCheckpointer) { close(stop) }, kcl.REQUESTED},
-		"claim":    {func(_ chan struct{}, cp *handOverCheckpointer) { cp.claim() }, kcl.ZOMBIE},
+		"shutdown": {func(stop func(), _ *handOverCheckpointer) { stop() }, kcl.REQUESTED},
+		"claim":    {func(_ func(), cp *handOverCheckpointer) { cp.claim() }, kcl.ZOMBIE},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cp := &handOverCheckpointer{}
 			rp := &shutdownProcessor{}
-			stop := make(chan struct{})
+			stopping, stop := context.WithCancel(context.Background())
+			defer stop()
 			kc := &blockingKinesis{}
-			sc := &PollingShardConsumer{
+			sc := &pollingShardConsumer{
 				commonShardConsumer: commonShardConsumer{
 					shard: handOverShard(), kc: kc, checkpointer: cp, recordProcessor: rp,
 					kclConfig: handOverConfig(), mService: metrics.NoopMonitoringService{},
 				},
-				stop: &stop, consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
+				consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
 			}
 
 			done := make(chan error, 1)
-			go func() { done <- sc.getRecords() }()
+			go func() { done <- sc.getRecords(context.Background(), stopping) }()
 			waitForReads(t, kc.reads, 1) // the read is in progress
 			tc.act(stop, cp)
 
@@ -559,9 +556,6 @@ func TestPollingConsumer_CancelsAReadInProgress(t *testing.T) {
 			case err := <-done:
 				require.NoError(t, err, "a cancelled read is not an error")
 			case <-time.After(5 * time.Second):
-				if name == "claim" {
-					close(stop)
-				}
 				t.Fatal("the read in progress was not cancelled")
 			}
 			assert.Equal(t, []kcl.ShutdownReason{tc.want}, rp.reasons)
@@ -607,14 +601,14 @@ func (k *scriptedKinesis) reads() int {
 	return k.calls
 }
 
-func newScriptedConsumer(kc KinesisSubscriberGetter, cp chk.Checkpointer, rp kcl.IRecordProcessor, stop *chan struct{}) *PollingShardConsumer {
+func newScriptedConsumer(kc kinesisClient, cp chk.Checkpointer, rp kcl.IRecordProcessor) *pollingShardConsumer {
 	cfg := handOverConfig().WithMaxRetryCount(1000)
-	return &PollingShardConsumer{
+	return &pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{
 			shard: handOverShard(), kc: kc, checkpointer: cp, recordProcessor: rp,
 			kclConfig: cfg, mService: metrics.NoopMonitoringService{},
 		},
-		stop: stop, consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
+		consumerID: "worker-1", mService: metrics.NoopMonitoringService{},
 	}
 }
 
@@ -651,17 +645,18 @@ func TestPollingConsumer_EachRetryWaitEndsOnShutdownOrClaim(t *testing.T) {
 			t.Run(name+"/"+event, func(t *testing.T) {
 				cp := &handOverCheckpointer{}
 				rp := &shutdownProcessor{}
-				stop := make(chan struct{})
+				stopping, stop := context.WithCancel(context.Background())
+				defer stop()
 				kc := &scriptedKinesis{getRecords: w.getRecords}
-				sc := newScriptedConsumer(kc, cp, rp, &stop)
+				sc := newScriptedConsumer(kc, cp, rp)
 
 				done := make(chan error, 1)
-				go func() { done <- sc.getRecords() }()
+				go func() { done <- sc.getRecords(context.Background(), stopping) }()
 				waitForReads(t, kc.reads, w.reads)
 				time.Sleep(20 * time.Millisecond) // into the wait after the last read
 				start := time.Now()
 				if event == "shutdown" {
-					close(stop)
+					stop()
 				} else {
 					cp.claim()
 				}
@@ -670,9 +665,6 @@ func TestPollingConsumer_EachRetryWaitEndsOnShutdownOrClaim(t *testing.T) {
 				case err := <-done:
 					require.NoError(t, err)
 				case <-time.After(10 * time.Second):
-					if event == "claim" {
-						close(stop)
-					}
 					t.Fatal("the wait was not interrupted")
 				}
 				assert.Less(t, time.Since(start), 500*time.Millisecond, "the wait ends early")
@@ -691,7 +683,8 @@ func TestPollingConsumer_CancelsAnIteratorRenewalInProgress(t *testing.T) {
 		t.Run(event, func(t *testing.T) {
 			cp := &handOverCheckpointer{}
 			rp := &shutdownProcessor{}
-			stop := make(chan struct{})
+			stopping, stop := context.WithCancel(context.Background())
+			defer stop()
 			renewing := make(chan struct{})
 			var once sync.Once
 			kc := &scriptedKinesis{
@@ -704,18 +697,17 @@ func TestPollingConsumer_CancelsAnIteratorRenewalInProgress(t *testing.T) {
 					return nil, ctx.Err()
 				},
 			}
-			sc := newScriptedConsumer(kc, cp, rp, &stop)
+			sc := newScriptedConsumer(kc, cp, rp)
 
 			done := make(chan error, 1)
-			go func() { done <- sc.getRecords() }()
+			go func() { done <- sc.getRecords(context.Background(), stopping) }()
 			select {
 			case <-renewing:
 			case <-time.After(5 * time.Second):
-				close(stop)
 				t.Fatal("the iterator was not renewed")
 			}
 			if event == "shutdown" {
-				close(stop)
+				stop()
 			} else {
 				cp.claim()
 			}
@@ -724,9 +716,6 @@ func TestPollingConsumer_CancelsAnIteratorRenewalInProgress(t *testing.T) {
 			case err := <-done:
 				require.NoError(t, err, "a cancelled renewal is not an error")
 			case <-time.After(5 * time.Second):
-				if event == "claim" {
-					close(stop)
-				}
 				t.Fatal("the iterator renewal was not cancelled")
 			}
 			assert.Equal(t, []kcl.ShutdownReason{want}, rp.reasons)
@@ -738,19 +727,20 @@ func TestPollingConsumer_CancelsAnIteratorRenewalInProgress(t *testing.T) {
 // processor hasn't been initialised yet, so it isn't shut down.
 func TestPollingConsumer_CancelsTheFirstIteratorCallOnShutdown(t *testing.T) {
 	rp := &shutdownProcessor{}
-	stop := make(chan struct{})
+	stopping, stop := context.WithCancel(context.Background())
+	defer stop()
 	calling := make(chan struct{})
 	kc := &blockingIteratorKinesis{calling: calling}
-	sc := newScriptedConsumer(kc, &handOverCheckpointer{}, rp, &stop)
+	sc := newScriptedConsumer(kc, &handOverCheckpointer{}, rp)
 
 	done := make(chan error, 1)
-	go func() { done <- sc.getRecords() }()
+	go func() { done <- sc.getRecords(context.Background(), stopping) }()
 	select {
 	case <-calling:
 	case <-time.After(5 * time.Second):
 		t.Fatal("GetShardIterator was not called")
 	}
-	close(stop)
+	stop()
 
 	select {
 	case err := <-done:

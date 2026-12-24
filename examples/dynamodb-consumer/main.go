@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"os"
 	"os/signal"
 	"syscall"
 
@@ -20,6 +19,10 @@ import (
 func main() {
 	log := logger.GetDefaultLogger()
 
+	// Cancelled by SIGINT and SIGTERM, which stops the worker gracefully
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	// 1. Configure KCL
 	kclConfig := cfg.NewKinesisClientLibConfig(
 		"my-app",    // applicationName (also used as DynamoDB table name)
@@ -34,7 +37,6 @@ func main() {
 
 	// 2. Build the AWS clients from the SDK's default credential chain.
 	// Clients you build yourself work as well.
-	ctx := context.Background()
 	kinesisClient, err := awsclients.NewKinesisClient(ctx, kclConfig)
 	if err != nil {
 		log.Fatalf("Failed to create Kinesis client: %v", err)
@@ -50,17 +52,12 @@ func main() {
 		WithKinesis(kinesisClient).
 		WithCheckpointer(dynamochk.NewDynamoCheckpoint(kclConfig).WithDynamoDB(dynamoClient))
 
-	// 4. Start consuming
-	if err := worker.Start(); err != nil {
-		log.Fatalf("Failed to start worker: %v", err)
+	// 4. Consume until ctx is cancelled. The shutdown then waits for the batches in
+	// progress for up to ShutdownGraceMillis (20 s by default).
+	if err := worker.Run(ctx); err != nil {
+		log.Fatalf("Worker failed: %v", err)
 	}
-
-	// 5. Graceful shutdown on SIGINT/SIGTERM
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-sigs
-	log.Infof("Received %s, shutting down...", sig)
-	worker.Shutdown()
+	log.Infof("Worker stopped")
 }
 
 // --- Record Processor ---

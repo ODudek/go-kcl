@@ -40,7 +40,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	m1 := MockKinesisSubscriberGetter{}
 	ret := kinesis.GetRecordsOutput{}
 	m1.On("GetRecords", mock.Anything, mock.Anything, mock.Anything).Return(&ret, nil)
-	psc := PollingShardConsumer{
+	psc := pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{kc: &m1},
 	}
 	gri := kinesis.GetRecordsInput{
@@ -53,7 +53,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 
 	// check that errLocalTPSExceeded is thrown when trying more than 5 TPS
 	m2 := MockKinesisSubscriberGetter{}
-	psc2 := PollingShardConsumer{
+	psc2 := pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{kc: &m2},
 		callsLeft:           0,
 	}
@@ -69,7 +69,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	m3 := MockKinesisSubscriberGetter{}
 	ret3 := kinesis.GetRecordsOutput{}
 	m3.On("GetRecords", mock.Anything, mock.Anything, mock.Anything).Return(&ret3, nil)
-	psc3 := PollingShardConsumer{
+	psc3 := pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{kc: &m3},
 		callsLeft:           2,
 		bytesRead:           0,
@@ -88,7 +88,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	m4 := MockKinesisSubscriberGetter{}
 	ret4 := kinesis.GetRecordsOutput{Records: nil}
 	m4.On("GetRecords", mock.Anything, mock.Anything, mock.Anything).Return(&ret4, nil)
-	psc4 := PollingShardConsumer{
+	psc4 := pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{kc: &m4},
 		callsLeft:           2,
 		bytesRead:           MaxBytes,
@@ -114,7 +114,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	m5 := MockKinesisSubscriberGetter{}
 	ret5 := kinesis.GetRecordsOutput{}
 	m5.On("GetRecords", mock.Anything, mock.Anything, mock.Anything).Return(&ret5, nil)
-	psc5 := PollingShardConsumer{
+	psc5 := pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{kc: &m5},
 		callsLeft:           2,
 		bytesRead:           MaxBytesPerSecond * 3,
@@ -138,7 +138,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	m6 := MockKinesisSubscriberGetter{}
 	ret6 := kinesis.GetRecordsOutput{Records: nil}
 	m6.On("GetRecords", mock.Anything, mock.Anything, mock.Anything).Return(&ret6, nil)
-	psc6 := PollingShardConsumer{
+	psc6 := pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{kc: &m6},
 		callsLeft:           2,
 		bytesRead:           MaxBytesPerSecond * 4,
@@ -163,7 +163,7 @@ func TestCallGetRecordsAPI(t *testing.T) {
 	m7 := MockKinesisSubscriberGetter{}
 	ret7 := kinesis.GetRecordsOutput{Records: nil}
 	m7.On("GetRecords", mock.Anything, mock.Anything, mock.Anything).Return(&ret7, testGetRecordsError)
-	psc7 := PollingShardConsumer{
+	psc7 := pollingShardConsumer{
 		commonShardConsumer: commonShardConsumer{kc: &m7},
 		callsLeft:           2,
 		bytesRead:           0,
@@ -331,7 +331,7 @@ func TestPollingShardConsumer_checkCoolOffPeriod(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sc := &PollingShardConsumer{
+			sc := &pollingShardConsumer{
 				lastCheckTime: tt.fields.lastCheckTime,
 				remBytes:      tt.fields.remBytes,
 				bytesRead:     tt.fields.bytesRead,
@@ -341,11 +341,11 @@ func TestPollingShardConsumer_checkCoolOffPeriod(t *testing.T) {
 			}
 			got, err := sc.checkCoolOffPeriod()
 			if (err != nil) != tt.wantErr {
-				t.Errorf("PollingShardConsumer.checkCoolOffPeriod() error = %v, wantErr %v", err, tt.wantErr)
+				t.Errorf("pollingShardConsumer.checkCoolOffPeriod() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
 			if got != tt.want {
-				t.Errorf("PollingShardConsumer.checkCoolOffPeriod() = %v, want %v", got, tt.want)
+				t.Errorf("pollingShardConsumer.checkCoolOffPeriod() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -357,12 +357,13 @@ func TestPollingShardConsumer_checkCoolOffPeriod(t *testing.T) {
 // A renewal that finished after the release would lease the shard again.
 func TestPollingConsumer_ReleasesTheLeaseAfterARenewalInProgress(t *testing.T) {
 	cp := &slowRenewal{started: make(chan struct{}), finish: make(chan struct{})}
-	stop := make(chan struct{})
-	sc := newScriptedConsumer(&idleKinesis{}, cp, &shutdownProcessor{}, &stop)
+	stopping, stop := context.WithCancel(context.Background())
+	defer stop()
+	sc := newScriptedConsumer(&idleKinesis{}, cp, &shutdownProcessor{})
 	done := make(chan error, 1)
-	go func() { done <- sc.getRecords() }()
+	go func() { done <- sc.getRecords(context.Background(), stopping) }()
 	<-cp.started
-	close(stop)
+	stop()
 
 	select {
 	case <-done:

@@ -63,7 +63,7 @@ func TestGetLeaseScript_AcquisitionKeepsTheStoredCheckpoint(t *testing.T) {
 	shard.SetClaimRequest("worker-2")
 	shard.SetLeaseTimeout(leaseTimeout)
 
-	require.NoError(t, cp.GetLease(shard, "worker-2"))
+	require.NoError(t, cp.GetLease(t.Context(), shard, "worker-2"))
 	row := stored(t, cp, "s1")
 	assert.Equal(t, "worker-2", row["AssignedTo"])
 	assert.Equal(t, "c2", row["Checkpoint"], "the previous owner's last checkpoint is kept")
@@ -78,7 +78,7 @@ func TestGetLeaseScript_LeavesALiveLeaseAloneWhateverTheCallersView(t *testing.T
 	shard := newShard("s1")
 	shard.SetLeaseTimeout(time.Now().Add(-3 * time.Minute).UTC())
 
-	assert.ErrorAs(t, cp.GetLease(shard, "worker-2"), &chk.ErrLeaseNotAcquired{})
+	assert.ErrorAs(t, cp.GetLease(t.Context(), shard, "worker-2"), &chk.ErrLeaseNotAcquired{})
 	assert.Equal(t, "worker-1", stored(t, cp, "s1")["AssignedTo"])
 }
 
@@ -88,7 +88,7 @@ func TestGetLeaseScript_AcquisitionWritesTheCheckpointWhenNoneIsStored(t *testin
 
 	shard := newShard("s1")
 	shard.SetCheckpoint("c1")
-	require.NoError(t, cp.GetLease(shard, "worker-1"))
+	require.NoError(t, cp.GetLease(t.Context(), shard, "worker-1"))
 	assert.Equal(t, "c1", stored(t, cp, "s1")["Checkpoint"])
 }
 
@@ -101,7 +101,7 @@ func TestGetLeaseScript_RenewalLeavesTheCheckpointAlone(t *testing.T) {
 
 	shard := newShard("s1")
 	shard.SetCheckpoint("c0") // read before the processor's last checkpoint
-	require.NoError(t, cp.GetLease(shard, "worker-1"))
+	require.NoError(t, cp.GetLease(t.Context(), shard, "worker-1"))
 	assert.Equal(t, "c1", stored(t, cp, "s1")["Checkpoint"])
 }
 
@@ -117,10 +117,10 @@ func TestCheckpointSequence_KeepsAPendingClaim(t *testing.T) {
 	shard.SetLeaseOwner("worker-1")
 	shard.SetLeaseTimeout(leaseTimeout)
 	shard.SetClaimRequest("worker-2")
-	require.ErrorIs(t, cp.GetLease(shard, "worker-1"), chk.ErrClaimedByAnotherWorker)
+	require.ErrorIs(t, cp.GetLease(t.Context(), shard, "worker-1"), chk.ErrClaimedByAnotherWorker)
 
 	shard.SetCheckpoint("c2")
-	require.NoError(t, cp.CheckpointSequence(shard))
+	require.NoError(t, cp.CheckpointSequence(t.Context(), shard))
 	row := stored(t, cp, "s1")
 	assert.Equal(t, "c2", row["Checkpoint"])
 	assert.Equal(t, "worker-2", row["ClaimRequest"], "the claim survives the checkpoint")
@@ -136,7 +136,7 @@ func TestCheckpointSequence_RefusesALeaseHeldByAnotherWorker(t *testing.T) {
 	shard := newShard("s1")
 	shard.SetLeaseOwner("worker-1")
 	shard.SetCheckpoint("c2")
-	err := cp.CheckpointSequence(shard)
+	err := cp.CheckpointSequence(t.Context(), shard)
 	require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
 
 	row := stored(t, cp, "s1")
@@ -150,7 +150,7 @@ func TestCheckpointSequence_RefusesAReleasedLease(t *testing.T) {
 
 	shard := newShard("s1")
 	shard.SetCheckpoint("c2")
-	require.ErrorAs(t, cp.CheckpointSequence(shard), &chk.ErrLeaseNotAcquired{})
+	require.ErrorAs(t, cp.CheckpointSequence(t.Context(), shard), &chk.ErrLeaseNotAcquired{})
 	assert.Equal(t, "c1", stored(t, cp, "s1")["Checkpoint"])
 }
 
@@ -165,7 +165,7 @@ func TestCheckpointSequence_WritesOnlyTheCheckpoint(t *testing.T) {
 	shard.SetCheckpoint("c1")
 	shard.ParentShardId = "s0"
 	shard.SetLeaseTimeout(time.Now().Add(time.Hour)) // stale in-memory value
-	require.NoError(t, cp.CheckpointSequence(shard))
+	require.NoError(t, cp.CheckpointSequence(t.Context(), shard))
 
 	row := stored(t, cp, "s1")
 	assert.Equal(t, "c1", row["Checkpoint"])
@@ -230,7 +230,7 @@ func TestClaimShardScript(t *testing.T) {
 		cp := checkpointerFor(t, mr, "worker-2")
 		shard := newShard("s1")
 
-		require.NoError(t, cp.ClaimShard(shard, "worker-2"))
+		require.NoError(t, cp.ClaimShard(t.Context(), shard, "worker-2"))
 		assert.Equal(t, "worker-2", stored(t, cp, "s1")["ClaimRequest"])
 		assert.Equal(t, "worker-2", shard.GetClaimRequest())
 	})
@@ -242,7 +242,7 @@ func TestClaimShardScript(t *testing.T) {
 		storeShard(t, owner, "s1", append(held, "ClaimRequest", "worker-3")...)
 		cp := checkpointerFor(t, mr, "worker-2")
 
-		err := cp.ClaimShard(newShard("s1"), "worker-2")
+		err := cp.ClaimShard(t.Context(), newShard("s1"), "worker-2")
 		require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
 		require.ErrorContains(t, err, "claim already exists")
 		assert.Equal(t, "worker-3", stored(t, cp, "s1")["ClaimRequest"])
@@ -252,7 +252,7 @@ func TestClaimShardScript(t *testing.T) {
 		storeShard(t, owner, "s1", "AssignedTo", "worker-1", "LeaseTimeout", leaseTimeout, "Checkpoint", chk.ShardEnd)
 		cp := checkpointerFor(t, mr, "worker-2")
 
-		err := cp.ClaimShard(newShard("s1"), "worker-2")
+		err := cp.ClaimShard(t.Context(), newShard("s1"), "worker-2")
 		require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
 		require.ErrorContains(t, err, "SHARD_END")
 		assert.Empty(t, stored(t, cp, "s1")["ClaimRequest"])
@@ -262,7 +262,7 @@ func TestClaimShardScript(t *testing.T) {
 		storeShard(t, owner, "s1", "AssignedTo", "worker-1", "LeaseTimeout", leaseTimeout)
 		cp := checkpointerFor(t, mr, "worker-2")
 
-		require.NoError(t, cp.ClaimShard(newShard("s1"), "worker-2"))
+		require.NoError(t, cp.ClaimShard(t.Context(), newShard("s1"), "worker-2"))
 		row := stored(t, cp, "s1")
 		assert.Equal(t, "worker-2", row["ClaimRequest"])
 		assert.NotContains(t, row, "Checkpoint", "no empty checkpoint is stored")
@@ -307,7 +307,7 @@ func TestRemoveLeaseOwnerScript(t *testing.T) {
 		cp, _ := newMiniredisCheckpointer(t)
 		storeShard(t, cp, "s1", "AssignedTo", "worker-1", "Checkpoint", "c1", "ClaimRequest", "worker-2")
 
-		require.NoError(t, cp.RemoveLeaseOwner("s1"))
+		require.NoError(t, cp.RemoveLeaseOwner(t.Context(), "s1"))
 		row := stored(t, cp, "s1")
 		assert.NotContains(t, row, "AssignedTo")
 		assert.Equal(t, "c1", row["Checkpoint"])
@@ -317,7 +317,7 @@ func TestRemoveLeaseOwnerScript(t *testing.T) {
 		cp, _ := newMiniredisCheckpointer(t)
 		storeShard(t, cp, "s1", "AssignedTo", "worker-2")
 
-		require.ErrorAs(t, cp.RemoveLeaseOwner("s1"), &chk.ErrLeaseNotAcquired{})
+		require.ErrorAs(t, cp.RemoveLeaseOwner(t.Context(), "s1"), &chk.ErrLeaseNotAcquired{})
 		assert.Equal(t, "worker-2", stored(t, cp, "s1")["AssignedTo"])
 	})
 }

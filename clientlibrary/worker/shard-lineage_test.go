@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"sort"
 	"sync"
 	"testing"
@@ -26,15 +27,15 @@ type lineageCheckpointer struct {
 	removeErr  error
 }
 
-func (c *lineageCheckpointer) FetchCheckpoint(s *par.ShardStatus) error {
+func (c *lineageCheckpointer) FetchCheckpoint(ctx context.Context, s *par.ShardStatus) error {
 	c.reads[s.ID]++
 	if c.unreadable[s.ID] {
 		return errStoreTimeout
 	}
-	return c.fakeCheckpointer.FetchCheckpoint(s)
+	return c.fakeCheckpointer.FetchCheckpoint(ctx, s)
 }
 
-func (c *lineageCheckpointer) RemoveLeaseInfo(id string) error {
+func (c *lineageCheckpointer) RemoveLeaseInfo(ctx context.Context, id string) error {
 	if c.removeErr != nil {
 		return c.removeErr
 	}
@@ -109,9 +110,9 @@ func idsOf(shards []*par.ShardStatus) []string {
 func startOf(t *testing.T, w *Worker, id string) types.ShardIteratorType {
 	t.Helper()
 	shard := w.shardStatus[id]
-	sc, ok := w.newShardConsumer(shard, w.currentLineage().startsAtTrimHorizon(shard)).(*PollingShardConsumer)
+	sc, ok := w.newShardConsumer(shard, w.currentLineage().startsAtTrimHorizon(t.Context(), shard)).(*pollingShardConsumer)
 	require.True(t, ok)
-	position, err := sc.getStartingPosition()
+	position, err := sc.getStartingPosition(t.Context())
 	require.NoError(t, err)
 	return position.Type
 }
@@ -296,7 +297,7 @@ func TestAcquireLeases_ParentGate(t *testing.T) {
 			}
 
 			got := map[string]types.ShardIteratorType{}
-			for _, id := range idsOf(w.acquireLeases()) {
+			for _, id := range idsOf(w.acquireLeases(t.Context(), t.Context())) {
 				got[id] = startOf(t, w, id)
 			}
 
@@ -304,7 +305,7 @@ func TestAcquireLeases_ParentGate(t *testing.T) {
 				tc.want = map[string]types.ShardIteratorType{}
 			}
 			assert.Equal(t, tc.want, got)
-			assert.Equal(t, tc.blocked, w.hasBlockedShards())
+			assert.Equal(t, tc.blocked, w.hasBlockedShards(t.Context()))
 		})
 	}
 }
@@ -316,7 +317,7 @@ func TestAcquireLeases_OneLeaseNeverGoesToAChildFirst(t *testing.T) {
 		w, cp := newLineageWorker(config.TRIM_HORIZON, nil,
 			closed("p"), closed("a", "p"), closed("b", "p"), open("m", "a", "b"))
 		w.kclConfig.MaxLeasesForWorker = 1
-		w.acquireLeases()
+		w.acquireLeases(t.Context(), t.Context())
 		require.Equal(t, []string{"p"}, cp.leased)
 	}
 }
@@ -327,12 +328,12 @@ func TestAcquireLeases_ShardClosedAfterItWasFoundIsLeased(t *testing.T) {
 	stream.add("p")
 	w, _ := newLineageWorker(config.LATEST, nil)
 	w.streamName, w.kc = "stream", stream.client()
-	require.NoError(t, w.syncShard())
+	require.NoError(t, w.syncShard(t.Context()))
 	stream.add("a", "p")
-	require.NoError(t, w.syncShard())
+	require.NoError(t, w.syncShard(t.Context()))
 
-	assert.Equal(t, []string{"p"}, idsOf(w.acquireLeases()))
-	assert.True(t, w.hasBlockedShards())
+	assert.Equal(t, []string{"p"}, idsOf(w.acquireLeases(t.Context(), t.Context())))
+	assert.True(t, w.hasBlockedShards(t.Context()))
 }
 
 // The record processor's checkpointer sets the checkpoint in memory before
@@ -346,13 +347,13 @@ func TestAcquireLeases_ParentStillConsumedBlocksWhateverItsCheckpointInMemory(t 
 	p.SetCheckpoint(chk.ShardEnd)
 	w.setConsuming("p", true)
 
-	assert.Empty(t, w.acquireLeases())
+	assert.Empty(t, w.acquireLeases(t.Context(), t.Context()))
 	assert.Empty(t, cp.leased)
 
 	// The write failed and the consumer exited: p is read again, a waits.
 	w.consumerExited(p)
-	assert.Equal(t, []string{"p"}, idsOf(w.acquireLeases()))
-	assert.True(t, w.hasBlockedShards())
+	assert.Equal(t, []string{"p"}, idsOf(w.acquireLeases(t.Context(), t.Context())))
+	assert.True(t, w.hasBlockedShards(t.Context()))
 }
 
 // The same when p has never been checkpointed: there is no stored checkpoint to
@@ -361,8 +362,8 @@ func TestAcquireLeases_UnstoredShardEndWithoutAStoredCheckpointIsDropped(t *test
 	w, _ := newLineageWorker(config.LATEST, rows{"p": {timeout: time.Now()}}, closed("p"), open("a", "p"))
 	w.shardStatus["p"].SetCheckpoint(chk.ShardEnd)
 
-	assert.Equal(t, []string{"p"}, idsOf(w.acquireLeases()))
-	assert.True(t, w.hasBlockedShards())
+	assert.Equal(t, []string{"p"}, idsOf(w.acquireLeases(t.Context(), t.Context())))
+	assert.True(t, w.hasBlockedShards(t.Context()))
 }
 
 // Another worker's sync noticed first that the finished p has left the stream,
@@ -370,12 +371,12 @@ func TestAcquireLeases_UnstoredShardEndWithoutAStoredCheckpointIsDropped(t *test
 func TestAcquireLeases_FinishedShardWhoseRowWasRemovedIsNotLeasedAgain(t *testing.T) {
 	for _, position := range []config.InitialPositionInStream{config.LATEST, config.TRIM_HORIZON} {
 		w, cp := newLineageWorker(position, rows{"p": expired(chk.ShardEnd), "a": held("7")}, closed("p"), open("a", "p"))
-		require.Empty(t, w.acquireLeases())
-		require.NoError(t, cp.RemoveLeaseInfo("p"))
+		require.Empty(t, w.acquireLeases(t.Context(), t.Context()))
+		require.NoError(t, cp.RemoveLeaseInfo(t.Context(), "p"))
 
-		assert.Empty(t, w.acquireLeases())
+		assert.Empty(t, w.acquireLeases(t.Context(), t.Context()))
 		assert.Empty(t, cp.leased)
-		assert.False(t, w.hasBlockedShards())
+		assert.False(t, w.hasBlockedShards(t.Context()))
 	}
 }
 
@@ -413,9 +414,9 @@ func TestActiveWorkers_CountsOnlyShardsThatCanBeRead(t *testing.T) {
 		closed("p"), open("a", "p"), // a is blocked and free
 		open("b", "p"), // blocked, leased by an older version
 		closed("history"), open("s"))
-	w.refreshShards()
+	w.refreshShards(t.Context())
 
-	workers, open := w.activeWorkers()
+	workers, open := w.activeWorkers(t.Context())
 
 	assert.Equal(t, 3, open, "p, b and s")
 	assert.Equal(t, []string{"b", "p"}, idsOf(workers["worker-2"]))
@@ -427,9 +428,9 @@ func TestRebalance_BlockedAndHistoryShardsDontPreventStealing(t *testing.T) {
 	w, cp := newLineageWorker(config.LATEST,
 		rows{"p": held("5"), "s1": held("1"), "s2": held("2"), "s3": held("3")},
 		closed("p"), open("a", "p"), closed("history"), open("s1"), open("s2"), open("s3"))
-	require.Empty(t, w.acquireLeases())
+	require.Empty(t, w.acquireLeases(t.Context(), t.Context()))
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 
 	assert.Len(t, cp.claims, 2, "4 open shards over 2 workers")
 	assert.NotContains(t, cp.claims, "a")
@@ -441,9 +442,9 @@ func TestRebalance_DoesNotClaimABlockedShard(t *testing.T) {
 	for range 20 {
 		w, cp := newLineageWorker(config.LATEST, rows{"p": held("5"), "a": held(""), "b": held("")},
 			closed("p"), open("a", "p"), open("b", "p"))
-		require.Empty(t, w.acquireLeases())
+		require.Empty(t, w.acquireLeases(t.Context(), t.Context()))
 
-		require.NoError(t, w.rebalance())
+		require.NoError(t, w.rebalance(t.Context()))
 		require.Equal(t, []string{"p"}, cp.claims)
 	}
 }
@@ -452,15 +453,15 @@ func TestRebalance_DoesNotClaimABlockedShard(t *testing.T) {
 // and not at all when no shard's start depends on it.
 func TestLineage_ReadsTrimmedParentsOnlyWhenNeeded(t *testing.T) {
 	w, cp := newLineageWorker(config.LATEST, rows{"p": expired("5")}, open("a", "p"), open("b", "p"))
-	require.Len(t, w.acquireLeases(), 2)
+	require.Len(t, w.acquireLeases(t.Context(), t.Context()), 2)
 	assert.Equal(t, 1, cp.reads["p"])
 
 	w, cp = newLineageWorker(config.LATEST, rows{"p": expired("5"), "a": expired("7")}, open("a", "p"))
-	require.Len(t, w.acquireLeases(), 1)
+	require.Len(t, w.acquireLeases(t.Context(), t.Context()), 1)
 	assert.Zero(t, cp.reads["p"], "a resumes from its checkpoint")
 
 	w, cp = newLineageWorker(config.TRIM_HORIZON, nil, open("a", "p"))
-	require.Len(t, w.acquireLeases(), 1)
+	require.Len(t, w.acquireLeases(t.Context(), t.Context()), 1)
 	assert.Zero(t, cp.reads["p"], "TRIM_HORIZON is what the answer could change it to")
 }
 
@@ -478,7 +479,7 @@ func TestLineage_ManyGenerationsOfSplitsAndMerges(t *testing.T) {
 	shards = append(shards, open("last", previous))
 	w, _ := newLineageWorker(config.LATEST, nil, shards...)
 
-	assert.Equal(t, []string{"last"}, idsOf(w.acquireLeases()))
+	assert.Equal(t, []string{"last"}, idsOf(w.acquireLeases(t.Context(), t.Context())))
 	assert.Equal(t, latest, startOf(t, w, "last"))
 }
 
@@ -487,9 +488,9 @@ func TestFanOutConsumer_StartsAChildAtTrimHorizon(t *testing.T) {
 	w, _ := newLineageWorker(config.LATEST, nil, open("a", "p"))
 	w.kclConfig.EnableEnhancedFanOutConsumer = true
 	for startAtTrimHorizon, want := range map[bool]types.ShardIteratorType{true: trimHorizon, false: latest} {
-		sc, ok := w.newShardConsumer(w.shardStatus["a"], startAtTrimHorizon).(*FanOutShardConsumer)
+		sc, ok := w.newShardConsumer(w.shardStatus["a"], startAtTrimHorizon).(*fanOutShardConsumer)
 		require.True(t, ok)
-		position, err := sc.getStartingPosition()
+		position, err := sc.getStartingPosition(t.Context())
 		require.NoError(t, err)
 		assert.Equal(t, want, position.Type)
 	}
@@ -530,37 +531,37 @@ func TestSyncShard_KeepsTheRowOfATrimmedParentUntilItsChildrenHaveStarted(t *tes
 		"p": expired(chk.ShardEnd), "q": expired(chk.ShardEnd), "gone": expired(chk.ShardEnd),
 	})
 	w.streamName, w.kc = "stream", stream.client()
-	require.NoError(t, w.syncShard())
+	require.NoError(t, w.syncShard(t.Context()))
 	for _, id := range []string{"p", "q", "gone"} {
 		stream.trim(id)
 	}
 
-	require.NoError(t, w.syncShard())
+	require.NoError(t, w.syncShard(t.Context()))
 	assert.Equal(t, []string{"gone"}, cp.removed, "no children")
 	assert.NotContains(t, w.shardStatus, "p", "it is no longer consumed, only its row stays")
 
-	require.Equal(t, []string{"a", "m"}, idsOf(w.acquireLeases()))
+	require.Equal(t, []string{"a", "m"}, idsOf(w.acquireLeases(t.Context(), t.Context())))
 	assert.Equal(t, trimHorizon, startOf(t, w, "a"))
 	assert.Equal(t, trimHorizon, startOf(t, w, "m"))
-	require.NoError(t, w.syncShard())
+	require.NoError(t, w.syncShard(t.Context()))
 	assert.Equal(t, []string{"gone"}, cp.removed, "leased, but not checkpointed yet")
 
 	// a's checkpoint is only in memory: storing it failed.
 	w.shardStatus["a"].SetCheckpoint("1")
 	w.shardStatus["m"].SetCheckpoint("1")
 	cp.store["m"].checkpoint = "1"
-	require.NoError(t, w.syncShard())
+	require.NoError(t, w.syncShard(t.Context()))
 	assert.Equal(t, []string{"gone", "q"}, cp.removed, "m has started, a hasn't")
 
 	cp.store["a"].checkpoint = "1"
 	cp.removeErr = errStoreTimeout
-	require.NoError(t, w.syncShard())
+	require.NoError(t, w.syncShard(t.Context()))
 	assert.Contains(t, cp.store, "p")
 	cp.removeErr = nil
-	require.NoError(t, w.syncShard())
+	require.NoError(t, w.syncShard(t.Context()))
 	assert.Equal(t, []string{"gone", "q", "p"}, cp.removed, "a failed removal is tried again")
 	assert.Empty(t, w.delistedShards)
 
-	require.NoError(t, w.syncShard())
+	require.NoError(t, w.syncShard(t.Context()))
 	assert.Len(t, cp.removed, 3, "and not again once it succeeded")
 }

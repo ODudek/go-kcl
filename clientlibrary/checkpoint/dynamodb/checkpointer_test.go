@@ -51,13 +51,13 @@ func TestDescribeTable(t *testing.T) {
 		TableName: "TableName",
 		svc:       svc,
 	}
-	exists, usable, err := checkpoint.describeTable()
+	exists, usable, err := checkpoint.describeTable(t.Context())
 	assert.NoError(t, err)
 	assert.True(t, exists, "Table exists but returned false")
 	assert.True(t, usable)
 
 	checkpoint.svc = &mockDynamoDB{tableExist: false}
-	exists, usable, err = checkpoint.describeTable()
+	exists, usable, err = checkpoint.describeTable(t.Context())
 	assert.NoError(t, err)
 	assert.False(t, exists, "Table does not exist but returned true")
 	assert.False(t, usable)
@@ -66,7 +66,7 @@ func TestDescribeTable(t *testing.T) {
 func TestInit_RequiresADynamoDBClient(t *testing.T) {
 	kclConfig := cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "abc")
 
-	assert.ErrorIs(t, NewDynamoCheckpoint(kclConfig).Init(), ErrNoDynamoDBClient)
+	assert.ErrorIs(t, NewDynamoCheckpoint(kclConfig).Init(t.Context()), ErrNoDynamoDBClient)
 }
 
 // A DynamoCheckpoint is a checkpoint.Checkpointer.
@@ -82,8 +82,8 @@ func TestGetLeaseNotAcquired(t *testing.T) {
 		WithFailoverTimeMillis(300000)
 
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
-	_ = checkpoint.Init()
-	err := checkpoint.GetLease(&par.ShardStatus{
+	_ = checkpoint.Init(t.Context())
+	err := checkpoint.GetLease(t.Context(), &par.ShardStatus{
 		ID:         "0001",
 		Checkpoint: "",
 		Mux:        &sync.RWMutex{},
@@ -92,7 +92,7 @@ func TestGetLeaseNotAcquired(t *testing.T) {
 		t.Errorf("Error getting lease %s", err)
 	}
 
-	err = checkpoint.GetLease(&par.ShardStatus{
+	err = checkpoint.GetLease(t.Context(), &par.ShardStatus{
 		ID:         "0001",
 		Checkpoint: "",
 		Mux:        &sync.RWMutex{},
@@ -113,7 +113,7 @@ func TestGetLeaseAquired(t *testing.T) {
 		WithFailoverTimeMillis(300000)
 
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
-	_ = checkpoint.Init()
+	_ = checkpoint.Init(t.Context())
 	marshalledCheckpoint := map[string]types.AttributeValue{
 		chk.LeaseKeyKey: &types.AttributeValueMemberS{
 			Value: "0001",
@@ -139,7 +139,7 @@ func TestGetLeaseAquired(t *testing.T) {
 		Checkpoint: "deadbeef",
 		Mux:        &sync.RWMutex{},
 	}
-	err := checkpoint.GetLease(shard, "ijkl-mnop")
+	err := checkpoint.GetLease(t.Context(), shard, "ijkl-mnop")
 
 	if err != nil {
 		t.Errorf("Lease not aquired after timeout %s", err)
@@ -153,14 +153,14 @@ func TestGetLeaseAquired(t *testing.T) {
 	}
 
 	// release owner info
-	err = checkpoint.RemoveLeaseOwner(shard.ID)
+	err = checkpoint.RemoveLeaseOwner(t.Context(), shard.ID)
 	assert.Nil(t, err)
 
 	status := &par.ShardStatus{
 		ID:  shard.ID,
 		Mux: &sync.RWMutex{},
 	}
-	_ = checkpoint.FetchCheckpoint(status)
+	_ = checkpoint.FetchCheckpoint(t.Context(), status)
 
 	// checkpointer and parent shard id should be the same
 	assert.Equal(t, shard.Checkpoint, status.Checkpoint)
@@ -188,8 +188,8 @@ func TestGetLeaseShardClaimed(t *testing.T) {
 		WithLeaseStealing(true)
 
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
-	_ = checkpoint.Init()
-	err := checkpoint.GetLease(&par.ShardStatus{
+	_ = checkpoint.Init(t.Context())
+	err := checkpoint.GetLease(t.Context(), &par.ShardStatus{
 		ID:           "0001",
 		Checkpoint:   "",
 		LeaseTimeout: leaseTimeout,
@@ -199,7 +199,7 @@ func TestGetLeaseShardClaimed(t *testing.T) {
 		t.Errorf("Got a lease when it was already claimed by by ijkl-mnop: %s", err)
 	}
 
-	err = checkpoint.GetLease(&par.ShardStatus{
+	err = checkpoint.GetLease(t.Context(), &par.ShardStatus{
 		ID:           "0001",
 		Checkpoint:   "",
 		LeaseTimeout: leaseTimeout,
@@ -222,9 +222,9 @@ func TestGetLeaseLeavesALiveLeaseAloneWhateverItsOwnView(t *testing.T) {
 		},
 	}
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
-	_ = checkpoint.Init()
+	_ = checkpoint.Init(t.Context())
 
-	err := checkpoint.GetLease(&par.ShardStatus{
+	err := checkpoint.GetLease(t.Context(), &par.ShardStatus{
 		ID:           "0001",
 		LeaseTimeout: time.Now().Add(-3 * time.Minute).UTC(),
 		Mux:          &sync.RWMutex{},
@@ -259,8 +259,8 @@ func TestGetLeaseClaimRequestExpiredOwner(t *testing.T) {
 	}
 
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
-	_ = checkpoint.Init()
-	err := checkpoint.GetLease(&par.ShardStatus{
+	_ = checkpoint.Init(t.Context())
+	err := checkpoint.GetLease(t.Context(), &par.ShardStatus{
 		ID:           "0001",
 		Checkpoint:   "",
 		LeaseTimeout: leaseTimeout,
@@ -296,8 +296,8 @@ func TestGetLeaseClaimRequestExpiredClaimer(t *testing.T) {
 	}
 
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
-	_ = checkpoint.Init()
-	err := checkpoint.GetLease(&par.ShardStatus{
+	_ = checkpoint.Init(t.Context())
+	err := checkpoint.GetLease(t.Context(), &par.ShardStatus{
 		ID:           "0001",
 		Checkpoint:   "",
 		LeaseTimeout: leaseTimeout,
@@ -331,7 +331,7 @@ func TestFetchCheckpointWithStealing(t *testing.T) {
 		WithLeaseStealing(true)
 
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
-	_ = checkpoint.Init()
+	_ = checkpoint.Init(t.Context())
 
 	status := &par.ShardStatus{
 		ID:           "0001",
@@ -340,7 +340,7 @@ func TestFetchCheckpointWithStealing(t *testing.T) {
 		Mux:          &sync.RWMutex{},
 	}
 
-	_ = checkpoint.FetchCheckpoint(status)
+	_ = checkpoint.FetchCheckpoint(t.Context(), status)
 
 	leaseTimeout, _ := time.Parse(time.RFC3339, svc.item[chk.LeaseTimeoutKey].(*types.AttributeValueMemberS).Value)
 	assert.Equal(t, leaseTimeout, status.LeaseTimeout)
@@ -357,7 +357,7 @@ func TestGetLeaseConditional(t *testing.T) {
 		WithLeaseStealing(true)
 
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
-	_ = checkpoint.Init()
+	_ = checkpoint.Init(t.Context())
 	marshalledCheckpoint := map[string]types.AttributeValue{
 		chk.LeaseKeyKey: &types.AttributeValueMemberS{
 			Value: "0001",
@@ -387,12 +387,12 @@ func TestGetLeaseConditional(t *testing.T) {
 		ClaimRequest: "ijkl-mnop",
 		Mux:          &sync.RWMutex{},
 	}
-	err := checkpoint.FetchCheckpoint(shard)
+	err := checkpoint.FetchCheckpoint(t.Context(), shard)
 	if err != nil {
 		t.Errorf("Could not fetch checkpoint %s", err)
 	}
 
-	err = checkpoint.GetLease(shard, "ijkl-mnop")
+	err = checkpoint.GetLease(t.Context(), shard, "ijkl-mnop")
 	if err != nil {
 		t.Errorf("Lease not aquired after timeout %s", err)
 	}
@@ -406,7 +406,7 @@ func TestListActiveWorkers(t *testing.T) {
 		WithLeaseStealing(true)
 
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
-	err := checkpoint.Init()
+	err := checkpoint.Init(t.Context())
 	if err != nil {
 		t.Errorf("Checkpoint initialization failed: %+v", err)
 	}
@@ -425,7 +425,7 @@ func TestListActiveWorkers(t *testing.T) {
 		"0010": {ID: "0010", AssignedTo: "worker_0", Checkpoint: chk.ShardEnd, Mux: &sync.RWMutex{}},
 	}
 
-	workers, err := checkpoint.ListActiveWorkers(shardStatus)
+	workers, err := checkpoint.ListActiveWorkers(t.Context(), shardStatus)
 	if err != nil {
 		t.Error(err)
 	}
@@ -451,7 +451,7 @@ func TestFetchCheckpointWithoutCheckpointStillReadsLeaseOwner(t *testing.T) {
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
 
 	shard := &par.ShardStatus{ID: "0000", Mux: &sync.RWMutex{}}
-	err := checkpoint.FetchCheckpoint(shard)
+	err := checkpoint.FetchCheckpoint(t.Context(), shard)
 
 	assert.Equal(t, chk.ErrSequenceIDNotFound, err)
 	assert.Equal(t, "other-worker", shard.GetLeaseOwner())
@@ -466,7 +466,7 @@ func TestListActiveWorkersSkipsUnassignedShard(t *testing.T) {
 		WithLeaseStealing(true)
 
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
-	err := checkpoint.Init()
+	err := checkpoint.Init(t.Context())
 	if err != nil {
 		t.Errorf("Checkpoint initialization failed: %+v", err)
 	}
@@ -478,7 +478,7 @@ func TestListActiveWorkersSkipsUnassignedShard(t *testing.T) {
 		"0001": owned,
 	}
 
-	workers, err := checkpoint.ListActiveWorkers(shardStatus)
+	workers, err := checkpoint.ListActiveWorkers(t.Context(), shardStatus)
 	assert.NoError(t, err)
 	assert.Len(t, workers, 1)
 	assert.Len(t, workers["abc"], 1)
@@ -495,7 +495,7 @@ func TestClaimShard(t *testing.T) {
 		WithLeaseStealing(true)
 
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(svc)
-	_ = checkpoint.Init()
+	_ = checkpoint.Init(t.Context())
 
 	marshalledCheckpoint := map[string]types.AttributeValue{
 		"ShardID": &types.AttributeValueMemberS{
@@ -523,7 +523,7 @@ func TestClaimShard(t *testing.T) {
 		Mux:        &sync.RWMutex{},
 	}
 
-	err := checkpoint.ClaimShard(shard, "ijkl-mnop")
+	err := checkpoint.ClaimShard(t.Context(), shard, "ijkl-mnop")
 	if err != nil {
 		t.Errorf("Shard not claimed %s", err)
 	}
@@ -539,7 +539,7 @@ func TestClaimShard(t *testing.T) {
 		ID:  shard.ID,
 		Mux: &sync.RWMutex{},
 	}
-	_ = checkpoint.FetchCheckpoint(status)
+	_ = checkpoint.FetchCheckpoint(t.Context(), status)
 
 	// asiggnedTo, checkpointer, and parent shard id should be the same
 	assert.Equal(t, shard.AssignedTo, status.AssignedTo)
@@ -565,11 +565,11 @@ func TestRemoveLeaseOwnerExpiresTheLeaseTimeout(t *testing.T) {
 
 	// Another worker's view of the shard while "abc" still holds it.
 	other := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
-	assert.NoError(t, checkpoint.FetchCheckpoint(other))
+	assert.NoError(t, checkpoint.FetchCheckpoint(t.Context(), other))
 	assert.True(t, other.GetLeaseTimeout().After(time.Now()), "the lease is held")
 
 	before := time.Now().UTC()
-	assert.NoError(t, checkpoint.RemoveLeaseOwner("0001"))
+	assert.NoError(t, checkpoint.RemoveLeaseOwner(t.Context(), "0001"))
 
 	// Only this worker's own lease is released.
 	assert.Equal(t, "AssignedTo = :assigned_to", aws.ToString(svc.updateInput.ConditionExpression))
@@ -581,7 +581,7 @@ func TestRemoveLeaseOwnerExpiresTheLeaseTimeout(t *testing.T) {
 	assert.Equal(t, "deadbeef", svc.item[chk.SequenceNumberKey].(*types.AttributeValueMemberS).Value)
 
 	// The timeout is now, in the format FetchCheckpoint parses.
-	assert.NoError(t, checkpoint.FetchCheckpoint(other))
+	assert.NoError(t, checkpoint.FetchCheckpoint(t.Context(), other))
 	assert.False(t, other.GetLeaseTimeout().After(time.Now()), "the released lease must not count as held")
 	assert.False(t, other.GetLeaseTimeout().Before(before), "the timeout is set at release time")
 }
@@ -612,7 +612,7 @@ func TestRemoveLeaseOwnerLeavesAnotherWorkersLeaseAlone(t *testing.T) {
 	kclConfig := cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "abc")
 	checkpoint := NewDynamoCheckpoint(kclConfig).WithDynamoDB(ownerCheckingDynamoDB{svc})
 
-	err := checkpoint.RemoveLeaseOwner("0001")
+	err := checkpoint.RemoveLeaseOwner(t.Context(), "0001")
 
 	var conditionFailed *types.ConditionalCheckFailedException
 	assert.ErrorAs(t, err, &conditionFailed)
@@ -673,7 +673,7 @@ func newTableCheckpoint(t *testing.T, svc *tableDDB) *DynamoCheckpoint {
 func TestInit_ActiveTableIsUsedAsIs(t *testing.T) {
 	svc := &tableDDB{describe: []describeResponse{tableActive}}
 
-	assert.NoError(t, newTableCheckpoint(t, svc).Init())
+	assert.NoError(t, newTableCheckpoint(t, svc).Init(t.Context()))
 	assert.Equal(t, 1, svc.describes)
 	assert.Equal(t, 0, svc.creates)
 }
@@ -684,7 +684,7 @@ func TestInit_ActiveTableIsUsedAsIs(t *testing.T) {
 func TestInit_UpdatingTableIsUsedAsIs(t *testing.T) {
 	svc := &tableDDB{describe: []describeResponse{tableUpdating}}
 
-	assert.NoError(t, newTableCheckpoint(t, svc).Init())
+	assert.NoError(t, newTableCheckpoint(t, svc).Init(t.Context()))
 	assert.Equal(t, 1, svc.describes)
 	assert.Equal(t, 0, svc.creates)
 }
@@ -692,7 +692,7 @@ func TestInit_UpdatingTableIsUsedAsIs(t *testing.T) {
 func TestInit_CreatesAMissingTableAndWaitsUntilItIsActive(t *testing.T) {
 	svc := &tableDDB{describe: []describeResponse{tableMissing, tableCreating, tableCreating, tableActive}}
 
-	assert.NoError(t, newTableCheckpoint(t, svc).Init())
+	assert.NoError(t, newTableCheckpoint(t, svc).Init(t.Context()))
 	assert.Equal(t, 1, svc.creates)
 	assert.Equal(t, 4, svc.describes)
 }
@@ -705,7 +705,7 @@ func TestInit_TableCreatedByAnotherWorkerIsNotAnError(t *testing.T) {
 		createErr: &types.ResourceInUseException{Message: aws.String("Table already exists")},
 	}
 
-	assert.NoError(t, newTableCheckpoint(t, svc).Init())
+	assert.NoError(t, newTableCheckpoint(t, svc).Init(t.Context()))
 	assert.Equal(t, 1, svc.creates)
 }
 
@@ -717,13 +717,13 @@ func TestInit_WaitsForATableThatIsNotVisibleYet(t *testing.T) {
 		createErr: &types.ResourceInUseException{Message: aws.String("Table already exists")},
 	}
 
-	assert.NoError(t, newTableCheckpoint(t, svc).Init())
+	assert.NoError(t, newTableCheckpoint(t, svc).Init(t.Context()))
 }
 
 func TestInit_WaitsForATableThatIsBeingCreated(t *testing.T) {
 	svc := &tableDDB{describe: []describeResponse{tableCreating, tableCreating, tableActive}}
 
-	assert.NoError(t, newTableCheckpoint(t, svc).Init())
+	assert.NoError(t, newTableCheckpoint(t, svc).Init(t.Context()))
 	assert.Equal(t, 0, svc.creates, "a CREATING table exists and must not be created again")
 	assert.Equal(t, 3, svc.describes, "Init returns only once the table is ACTIVE")
 }
@@ -734,7 +734,7 @@ func TestInit_ReturnsDescribeTableErrors(t *testing.T) {
 	cause := errors.New("operation error DynamoDB: DescribeTable, context deadline exceeded")
 	svc := &tableDDB{describe: []describeResponse{{err: cause}}}
 
-	err := newTableCheckpoint(t, svc).Init()
+	err := newTableCheckpoint(t, svc).Init(t.Context())
 
 	require.ErrorIs(t, err, cause)
 	assert.Contains(t, err.Error(), "appName", "the error names the lease table")
@@ -745,13 +745,13 @@ func TestInit_ReturnsCreateTableErrors(t *testing.T) {
 	cause := errors.New("AccessDeniedException: not authorized to perform: dynamodb:CreateTable")
 	svc := &tableDDB{describe: []describeResponse{tableMissing}, createErr: cause}
 
-	assert.ErrorIs(t, newTableCheckpoint(t, svc).Init(), cause)
+	assert.ErrorIs(t, newTableCheckpoint(t, svc).Init(t.Context()), cause)
 }
 
 func TestInit_GivesUpWhenTheTableDoesNotBecomeActive(t *testing.T) {
 	svc := &tableDDB{describe: []describeResponse{tableCreating}}
 
-	err := newTableCheckpoint(t, svc).Init()
+	err := newTableCheckpoint(t, svc).Init(t.Context())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "ACTIVE")
@@ -805,7 +805,7 @@ func TestCheckpointSequenceKeepsAPendingClaim(t *testing.T) {
 	shard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
 	shard.SetLeaseOwner("abc")
 	shard.SetCheckpoint("seq-2")
-	require.NoError(t, checkpoint.CheckpointSequence(shard))
+	require.NoError(t, checkpoint.CheckpointSequence(t.Context(), shard))
 
 	assert.Equal(t, "seq-2", stringAttr(svc.item, chk.SequenceNumberKey))
 	assert.Equal(t, "thief", stringAttr(svc.item, chk.ClaimRequestKey), "the pending claim is kept")
@@ -828,7 +828,7 @@ func TestCheckpointSequenceRefusesALeaseHeldByAnotherWorker(t *testing.T) {
 	shard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
 	shard.SetLeaseOwner("abc")
 	shard.SetCheckpoint("stale-seq")
-	err := checkpoint.CheckpointSequence(shard)
+	err := checkpoint.CheckpointSequence(t.Context(), shard)
 
 	require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
 	assert.Equal(t, "seq-1", stringAttr(svc.item, chk.SequenceNumberKey), "the new owner's checkpoint is kept")
@@ -844,7 +844,7 @@ func TestCheckpointSequenceWritesTheParentShardID(t *testing.T) {
 	shard := &par.ShardStatus{ID: "0001", ParentShardId: "0000", Mux: &sync.RWMutex{}}
 	shard.SetLeaseOwner("abc")
 	shard.SetCheckpoint(chk.ShardEnd)
-	require.NoError(t, checkpoint.CheckpointSequence(shard))
+	require.NoError(t, checkpoint.CheckpointSequence(t.Context(), shard))
 
 	assert.Equal(t, chk.ShardEnd, stringAttr(svc.item, chk.SequenceNumberKey))
 	assert.Equal(t, "0000", stringAttr(svc.item, chk.ParentShardIdKey))
@@ -860,23 +860,23 @@ func TestClaimRequestInMemoryFollowsASteal(t *testing.T) {
 	owner := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "owner").WithLeaseStealing(true)).WithDynamoDB(db)
 	shard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
 
-	require.NoError(t, thief.FetchCheckpoint(shard))
+	require.NoError(t, thief.FetchCheckpoint(t.Context(), shard))
 	assert.Equal(t, "", shard.GetClaimRequest(), "fetch: no claim yet")
 
-	require.NoError(t, thief.ClaimShard(shard, "thief"))
+	require.NoError(t, thief.ClaimShard(t.Context(), shard, "thief"))
 	assert.Equal(t, "thief", shard.GetClaimRequest(), "claim: set on success")
 
-	require.NoError(t, thief.FetchCheckpoint(shard))
+	require.NoError(t, thief.FetchCheckpoint(t.Context(), shard))
 	assert.Equal(t, "thief", shard.GetClaimRequest(), "fetch: read from the row")
 
-	require.NoError(t, owner.RemoveLeaseOwner("0001"))
-	require.NoError(t, thief.FetchCheckpoint(shard))
+	require.NoError(t, owner.RemoveLeaseOwner(t.Context(), "0001"))
+	require.NoError(t, thief.FetchCheckpoint(t.Context(), shard))
 	assert.Equal(t, "thief", shard.GetClaimRequest(), "fetch: the claim survives the owner's release")
 
-	require.NoError(t, thief.GetLease(shard, "thief"))
+	require.NoError(t, thief.GetLease(t.Context(), shard, "thief"))
 	assert.Equal(t, "", shard.GetClaimRequest(), "lease: cleared once the steal is complete")
 
-	require.NoError(t, thief.FetchCheckpoint(shard))
+	require.NoError(t, thief.FetchCheckpoint(t.Context(), shard))
 	assert.Equal(t, "", shard.GetClaimRequest(), "fetch: the row has no claim any more")
 }
 
@@ -888,7 +888,7 @@ func TestFetchCheckpointClearsAStaleClaimRequest(t *testing.T) {
 	shard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
 	shard.SetClaimRequest("thief")
 
-	require.NoError(t, checkpoint.FetchCheckpoint(shard))
+	require.NoError(t, checkpoint.FetchCheckpoint(t.Context(), shard))
 	assert.Equal(t, "", shard.GetClaimRequest())
 }
 
@@ -934,7 +934,7 @@ func TestSyncLeasesRefreshesClaimRequest(t *testing.T) {
 	}
 	shards["unclaimed"].SetClaimRequest("thief") // stale: the claim is gone from the table
 
-	require.NoError(t, checkpoint.syncLeases(shards))
+	require.NoError(t, checkpoint.syncLeases(t.Context(), shards))
 	assert.Contains(t, aws.ToString(svc.input.ProjectionExpression), chk.ClaimRequestKey)
 	assert.Equal(t, "thief", shards["claimed"].GetClaimRequest())
 	assert.Equal(t, "", shards["unclaimed"].GetClaimRequest())
@@ -956,7 +956,7 @@ func TestGetLeaseAcquisitionKeepsTheStoredCheckpoint(t *testing.T) {
 	checkpoint := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-2")).WithDynamoDB(svc)
 
 	shard := &par.ShardStatus{ID: "0001", Checkpoint: "c1", Mux: &sync.RWMutex{}}
-	require.NoError(t, checkpoint.GetLease(shard, "worker-2"))
+	require.NoError(t, checkpoint.GetLease(t.Context(), shard, "worker-2"))
 
 	assert.Equal(t, "c2", svc.item[chk.SequenceNumberKey].(*types.AttributeValueMemberS).Value, "the stored checkpoint is kept")
 	assert.Equal(t, "c2", shard.GetCheckpoint(), "and is the one the new consumer starts from")
@@ -968,7 +968,7 @@ func TestGetLeaseAcquisitionOfAShardWithoutACheckpoint(t *testing.T) {
 	checkpoint := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-1")).WithDynamoDB(svc)
 
 	shard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
-	require.NoError(t, checkpoint.GetLease(shard, "worker-1"))
+	require.NoError(t, checkpoint.GetLease(t.Context(), shard, "worker-1"))
 
 	assert.NotContains(t, svc.item, chk.SequenceNumberKey)
 	assert.Contains(t, svc.conditionalExpression, "attribute_not_exists(Checkpoint)")
@@ -1006,7 +1006,7 @@ func TestGetLeaseRenewalLeavesTheCheckpointAlone(t *testing.T) {
 		shard.SetCheckpoint("c3")
 	}
 
-	require.NoError(t, checkpoint.GetLease(shard, "worker-1"))
+	require.NoError(t, checkpoint.GetLease(t.Context(), shard, "worker-1"))
 	stored, _ := storedValue(svc, chk.SequenceNumberKey)
 	assert.Equal(t, "c3", stored)
 	assert.Equal(t, "c3", shard.GetCheckpoint())
@@ -1025,7 +1025,7 @@ func TestGetLeaseRenewalKeepsAClaimPlacedMeanwhile(t *testing.T) {
 	})
 	svc.onWrite = func() { svc.item[chk.ClaimRequestKey] = s("worker-2") }
 
-	require.NoError(t, checkpoint.GetLease(&par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-1"))
+	require.NoError(t, checkpoint.GetLease(t.Context(), &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-1"))
 	claim, _ := storedValue(svc, chk.ClaimRequestKey)
 	assert.Equal(t, "worker-2", claim)
 }
@@ -1040,7 +1040,7 @@ func TestGetLeaseRenewalRemovesAnExpiredClaim(t *testing.T) {
 	shard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
 	shard.SetLeaseTimeout(leaseTimeout)
 
-	require.NoError(t, checkpoint.GetLease(shard, "worker-1"))
+	require.NoError(t, checkpoint.GetLease(t.Context(), shard, "worker-1"))
 	_, hasClaim := storedValue(svc, chk.ClaimRequestKey)
 	assert.False(t, hasClaim)
 }
@@ -1053,7 +1053,7 @@ func TestGetLeaseRenewalFailsWhenTheLeaseChangedMeanwhile(t *testing.T) {
 	})
 	svc.onWrite = func() { svc.item[chk.LeaseOwnerKey] = s("worker-2") }
 
-	err := checkpoint.GetLease(&par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-1")
+	err := checkpoint.GetLease(t.Context(), &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-1")
 	require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
 }
 
@@ -1066,7 +1066,7 @@ func TestGetLeaseAcquisitionFailsWhenACheckpointIsMadeMeanwhile(t *testing.T) {
 	})
 	svc.onWrite = func() { svc.item[chk.SequenceNumberKey] = s("c2") }
 
-	err := checkpoint.GetLease(&par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-2")
+	err := checkpoint.GetLease(t.Context(), &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-2")
 	require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
 	stored, _ := storedValue(svc, chk.SequenceNumberKey)
 	assert.Equal(t, "c2", stored)
@@ -1076,7 +1076,7 @@ func TestGetLeaseAcquisitionFailsWhenACheckpointIsMadeMeanwhile(t *testing.T) {
 func TestGetLeaseOfANewShard(t *testing.T) {
 	checkpoint, svc := newConditionalCheckpointer("worker-1", map[string]types.AttributeValue{})
 
-	require.NoError(t, checkpoint.GetLease(&par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-1"))
+	require.NoError(t, checkpoint.GetLease(t.Context(), &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}, "worker-1"))
 	owner, _ := storedValue(svc, chk.LeaseOwnerKey)
 	assert.Equal(t, "worker-1", owner)
 	_, hasCheckpoint := storedValue(svc, chk.SequenceNumberKey)
@@ -1094,19 +1094,19 @@ func TestClaimedShardWithoutACheckpointCanBeTakenOver(t *testing.T) {
 			claimer := NewDynamoCheckpoint(cfg.NewKinesisClientLibConfig("appName", "test", "us-west-2", "worker-2").WithLeaseStealing(true)).WithDynamoDB(svc)
 
 			ownerShard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
-			require.NoError(t, owner.GetLease(ownerShard, "worker-1"))
+			require.NoError(t, owner.GetLease(t.Context(), ownerShard, "worker-1"))
 
 			claimerShard := &par.ShardStatus{ID: "0001", Mux: &sync.RWMutex{}}
-			require.ErrorIs(t, claimer.FetchCheckpoint(claimerShard), chk.ErrSequenceIDNotFound)
-			require.NoError(t, claimer.ClaimShard(claimerShard, "worker-2"))
+			require.ErrorIs(t, claimer.FetchCheckpoint(t.Context(), claimerShard), chk.ErrSequenceIDNotFound)
+			require.NoError(t, claimer.ClaimShard(t.Context(), claimerShard, "worker-2"))
 			_, hasCheckpoint := storedValue(svc, chk.SequenceNumberKey)
 			assert.False(t, hasCheckpoint, "a claim doesn't store an empty checkpoint")
 			if legacyEmpty {
 				svc.item[chk.SequenceNumberKey] = s("")
 			}
 
-			require.NoError(t, owner.RemoveLeaseOwner("0001"))
-			require.NoError(t, claimer.GetLease(claimerShard, "worker-2"))
+			require.NoError(t, owner.RemoveLeaseOwner(t.Context(), "0001"))
+			require.NoError(t, claimer.GetLease(t.Context(), claimerShard, "worker-2"))
 			newOwner, _ := storedValue(svc, chk.LeaseOwnerKey)
 			assert.Equal(t, "worker-2", newOwner)
 		})

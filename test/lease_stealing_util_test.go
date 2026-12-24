@@ -217,7 +217,7 @@ func (tc *TestCluster) SpawnWorker() (string, *wk.Worker) {
 	config := tc.workerFactory.CreateKCLConfig(workerID, tc.config)
 	worker := tc.addWorker(workerID, config)
 
-	err := worker.Start()
+	err := worker.Start(context.Background())
 	assert.Nil(tc.t, err)
 	return workerID, worker
 }
@@ -225,6 +225,6 @@ func (tc *TestCluster) SpawnWorker() (string, *wk.Worker) {
 func (tc *TestCluster) Shutdown() {
 	for workerID, worker := range tc.workers {
 		tc.t.Logf("Shutting down worker: %v", workerID)
-		worker.Shutdown()
+		assert.NoError(tc.t, worker.Shutdown(context.Background()))
 	}
 }

@@ -334,3 +334,40 @@ func assertGaugeValue(t *testing.T, families map[string]*dto.MetricFamily, name 
 	actual := fam.GetMetric()[0].GetGauge().GetValue()
 	assert.InDelta(t, expected, actual, 0.001, "gauge %s", name)
 }
+
+// A worker that is started again calls Init again, and a second worker of the
+// application has a service of its own. Both must report to what is exported.
+func TestInit_AgainKeepsTheRegisteredMetrics(t *testing.T) {
+	reg := prom.NewRegistry()
+	processed := func() float64 {
+		families, err := reg.Gather()
+		require.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() == "app_processed_records" {
+				return family.GetMetric()[0].GetCounter().GetValue()
+			}
+		}
+		return 0
+	}
+	first := NewMonitoringServiceWithOptions(WithRegistry(reg))
+	require.NoError(t, first.Init("app", "stream", "worker-1"))
+	first.IncrRecordsProcessed("s", 3)
+	require.NoError(t, first.Init("app", "stream", "worker-1"))
+	first.IncrRecordsProcessed("s", 4)
+	assert.EqualValues(t, 7, processed())
+
+	second := NewMonitoringServiceWithOptions(WithRegistry(reg))
+	require.NoError(t, second.Init("app", "stream", "worker-2"))
+	second.IncrRecordsProcessed("s", 5)
+	assert.EqualValues(t, 12, processed())
+}
+
+func TestStart_RightAfterAShutdown(t *testing.T) {
+	svc := NewMonitoringServiceWithOptions(WithListenAddress("127.0.0.1:0"))
+	svc.registerer = prom.NewRegistry()
+	for range 100 {
+		require.NoError(t, svc.Init("app", "stream", "worker-1"))
+		require.NoError(t, svc.Start())
+		svc.Shutdown()
+	}
+}

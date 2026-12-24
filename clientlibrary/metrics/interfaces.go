@@ -27,7 +27,9 @@ package metrics
 // MonitoringService records KCL worker metrics including record processing
 // rate, bytes processed, stream lag, and lease acquisition/renewal events.
 // Metrics are tracked per shard. The service lifecycle is:
-// Init -> Start -> [metric recording] -> Shutdown.
+// Init -> Start -> [metric recording] -> Shutdown. A worker that is started again
+// repeats it with the same service. Init is not followed by Start and Shutdown
+// when the worker fails to start in between.
 type MonitoringService interface {
 	// Init initializes the service with application context (used as metric labels/dimensions).
 	Init(appName, streamName, workerID string) error

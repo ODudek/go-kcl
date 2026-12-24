@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"sync"
 
@@ -95,9 +96,9 @@ func hasRow(shard *par.ShardStatus) bool {
 
 // fetchRow reads the row of a shard that is not in the shard cache, or that
 // must be read without touching the cache. A missing row is not an error.
-func fetchRow(checkpointer chk.Checkpointer, shardID string) (*par.ShardStatus, error) {
+func fetchRow(ctx context.Context, checkpointer chk.Checkpointer, shardID string) (*par.ShardStatus, error) {
 	shard := &par.ShardStatus{ID: shardID, Mux: &sync.RWMutex{}}
-	if err := checkpointer.FetchCheckpoint(shard); err != nil && !errors.Is(err, chk.ErrSequenceIDNotFound) {
+	if err := checkpointer.FetchCheckpoint(ctx, shard); err != nil && !errors.Is(err, chk.ErrSequenceIDNotFound) {
 		return nil, err
 	}
 	return shard, nil
@@ -107,7 +108,7 @@ func fetchRow(checkpointer chk.Checkpointer, shardID string) (*par.ShardStatus, 
 // ancestor of the shard. Every record of the shard is then newer than what was
 // read from that ancestor, so none may be skipped. The answer is unknown when
 // an ancestor's row couldn't be read and no other ancestor settles it.
-func (l *lineage) descendsFromConsumed(shard *par.ShardStatus) answer {
+func (l *lineage) descendsFromConsumed(ctx context.Context, shard *par.ShardStatus) answer {
 	if known, ok := l.descends[shard.ID]; ok {
 		return known
 	}
@@ -116,7 +117,7 @@ func (l *lineage) descendsFromConsumed(shard *par.ShardStatus) answer {
 
 	result := no
 	for _, id := range parentIDs(shard) {
-		parentConsumed := l.wasConsumed(id)
+		parentConsumed := l.wasConsumed(ctx, id)
 		if parentConsumed == yes {
 			result = yes
 			break
@@ -131,15 +132,15 @@ func (l *lineage) descendsFromConsumed(shard *par.ShardStatus) answer {
 
 // wasConsumed reports whether this application has consumed the shard or one of
 // its ancestors.
-func (l *lineage) wasConsumed(id string) answer {
+func (l *lineage) wasConsumed(ctx context.Context, id string) answer {
 	shard, listed := l.shards[id]
 	if !listed {
-		return l.delistedHasRow(id)
+		return l.delistedHasRow(ctx, id)
 	}
 	if hasRow(shard) {
 		return yes
 	}
-	if result := l.descendsFromConsumed(shard); result != no {
+	if result := l.descendsFromConsumed(ctx, shard); result != no {
 		return result
 	}
 	if l.unreadable[id] {
@@ -149,14 +150,16 @@ func (l *lineage) wasConsumed(id string) answer {
 }
 
 // delistedHasRow reports whether a shard that has left the stream has a row.
-func (l *lineage) delistedHasRow(id string) answer {
+func (l *lineage) delistedHasRow(ctx context.Context, id string) answer {
 	if known, ok := l.delisted[id]; ok {
 		return known
 	}
 	result := no
-	row, err := fetchRow(l.checkpointer, id)
+	row, err := fetchRow(ctx, l.checkpointer, id)
 	if err != nil {
-		l.kclConfig.Logger.Warnf("Couldn't fetch the lease of parent shard %s: %+v", id, err)
+		if ctx.Err() == nil {
+			l.kclConfig.Logger.Warnf("Couldn't fetch the lease of parent shard %s: %+v", id, err)
+		}
 		result = unknown
 	} else if hasRow(row) {
 		result = yes
@@ -176,8 +179,8 @@ func (l *lineage) startDependsOnLineage(shard *par.ShardStatus) bool {
 // read from its beginning instead. Any worker gets the same answer until the
 // shard's first checkpoint, so it also holds when the shard changes hands
 // before that.
-func (l *lineage) startsAtTrimHorizon(shard *par.ShardStatus) bool {
-	return l.startDependsOnLineage(shard) && l.descendsFromConsumed(shard) == yes
+func (l *lineage) startsAtTrimHorizon(ctx context.Context, shard *par.ShardStatus) bool {
+	return l.startDependsOnLineage(shard) && l.descendsFromConsumed(ctx, shard) == yes
 }
 
 // descendantHasRow reports whether this application has leased a descendant of
@@ -228,7 +231,7 @@ func (l *lineage) descendantHasRow(id string) answer {
 // history if a descendant was leased. Parents are leased first, so the
 // application must have started at that descendant, with LATEST, and changing
 // the position later must not make it go back.
-func (l *lineage) isHistory(shard *par.ShardStatus) answer {
+func (l *lineage) isHistory(ctx context.Context, shard *par.ShardStatus) answer {
 	if hasRow(shard) || shard.EndingSequenceNumber == "" { // as listed when this worker found it
 		return no
 	}
@@ -238,7 +241,7 @@ func (l *lineage) isHistory(shard *par.ShardStatus) answer {
 			return no
 		}
 	}
-	switch l.descendsFromConsumed(shard) {
+	switch l.descendsFromConsumed(ctx, shard) {
 	case yes:
 		return no
 	case unknown:
@@ -250,8 +253,8 @@ func (l *lineage) isHistory(shard *par.ShardStatus) answer {
 
 // consumable reports whether the application should read the shard at all. A
 // shard that may be history counts as consumable, so its children wait for it.
-func (l *lineage) consumable(shard *par.ShardStatus) bool {
-	return l.isHistory(shard) != yes
+func (l *lineage) consumable(ctx context.Context, shard *par.ShardStatus) bool {
+	return l.isHistory(ctx, shard) != yes
 }
 
 // blocked reports whether the shard must wait for a parent: reading it now would
@@ -260,17 +263,17 @@ func (l *lineage) consumable(shard *par.ShardStatus) bool {
 // whatever its last checkpoint. A parent whose lease can't be read may be
 // unfinished, so it is waited for, and so is a row that must be read to know
 // where this shard starts or whether it is to be read at all.
-func (l *lineage) blocked(shard *par.ShardStatus) bool {
+func (l *lineage) blocked(ctx context.Context, shard *par.ShardStatus) bool {
 	for _, id := range parentIDs(shard) {
 		parent, listed := l.shards[id]
 		if !listed || l.finished(parent) {
 			continue
 		}
-		if l.unreadable[id] || l.consumable(parent) {
+		if l.unreadable[id] || l.consumable(ctx, parent) {
 			return true
 		}
 	}
-	return l.isHistory(shard) == unknown || l.startDependsOnLineage(shard) && l.descendsFromConsumed(shard) == unknown
+	return l.isHistory(ctx, shard) == unknown || l.startDependsOnLineage(shard) && l.descendsFromConsumed(ctx, shard) == unknown
 }
 
 // finished reports whether the shard has been processed to its end, as stored
@@ -281,6 +284,6 @@ func (l *lineage) finished(shard *par.ShardStatus) bool {
 }
 
 // leasable reports whether a free shard may be leased now.
-func (l *lineage) leasable(shard *par.ShardStatus) bool {
-	return l.consumable(shard) && !l.blocked(shard)
+func (l *lineage) leasable(ctx context.Context, shard *par.ShardStatus) bool {
+	return l.consumable(ctx, shard) && !l.blocked(ctx, shard)
 }

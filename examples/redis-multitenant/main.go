@@ -31,6 +31,10 @@ import (
 func main() {
 	log := logger.GetDefaultLogger()
 
+	// Cancelled by SIGINT and SIGTERM, which stops both workers gracefully
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	redisAddr := envOrDefault("REDIS_ADDRESS", "localhost:6379")
 	redisPwd := os.Getenv("REDIS_PASSWORD")
 
@@ -52,7 +56,7 @@ func main() {
 
 	// Both apps read streams in the same region, so they can share one
 	// Kinesis client, here built from the SDK's default credential chain.
-	kinesisClient, err := awsclients.NewKinesisClient(context.Background(), ordersConfig)
+	kinesisClient, err := awsclients.NewKinesisClient(ctx, ordersConfig)
 	if err != nil {
 		log.Fatalf("Failed to create Kinesis client: %v", err)
 	}
@@ -81,25 +85,17 @@ func main() {
 		WithKinesis(kinesisClient).
 		WithCheckpointer(eventsCheckpointer)
 
-	// Start both workers
+	// Run both workers until ctx is cancelled. If one of them fails, the other one
+	// is stopped as well.
 	var wg sync.WaitGroup
-	for _, w := range []*wk.Worker{ordersWorker, eventsWorker} {
-		wg.Add(1)
-		go func(worker *wk.Worker) {
-			defer wg.Done()
-			if err := worker.Start(); err != nil {
-				log.Errorf("Worker start failed: %v", err)
+	for name, worker := range map[string]*wk.Worker{"orders": ordersWorker, "events": eventsWorker} {
+		wg.Go(func() {
+			defer stop()
+			if err := worker.Run(ctx); err != nil {
+				log.Errorf("Worker %s failed: %v", name, err)
 			}
-		}(w)
+		})
 	}
-
-	// Graceful shutdown
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	<-sigs
-	log.Infof("Shutting down both workers...")
-	ordersWorker.Shutdown()
-	eventsWorker.Shutdown()
 	wg.Wait()
 }
 

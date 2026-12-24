@@ -61,7 +61,7 @@ func TestRegistryKey(t *testing.T) {
 func TestInit_Success(t *testing.T) {
 	mock := newMockRedisClient()
 	cp := newTestCheckpointer(mock, newMockScripter())
-	err := cp.Init()
+	err := cp.Init(t.Context())
 	require.NoError(t, err)
 }
 
@@ -69,7 +69,7 @@ func TestInit_PingFailure(t *testing.T) {
 	mock := newMockRedisClient()
 	mock.pingErr = errors.New("connection refused")
 	cp := newTestCheckpointer(mock, newMockScripter())
-	err := cp.Init()
+	err := cp.Init(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "redis ping failed")
 }
@@ -82,7 +82,7 @@ func TestGetLease_Success(t *testing.T) {
 	scripter.setResult(cp.getLeaseScript, "OK", nil)
 
 	shard := newShard("shard-001")
-	err := cp.GetLease(shard, "worker-1")
+	err := cp.GetLease(t.Context(), shard, "worker-1")
 	require.NoError(t, err)
 	assert.Equal(t, "worker-1", shard.GetLeaseOwner())
 	assert.False(t, shard.GetLeaseTimeout().IsZero())
@@ -96,7 +96,7 @@ func TestGetLease_ShardClaimed(t *testing.T) {
 	scripter.setResult(cp.getLeaseScript, "SHARD_CLAIMED", nil)
 
 	shard := newShard("shard-001")
-	err := cp.GetLease(shard, "worker-1")
+	err := cp.GetLease(t.Context(), shard, "worker-1")
 	require.ErrorIs(t, err, chk.ErrClaimedByAnotherWorker)
 	assert.Equal(t, chk.ErrShardClaimed, err.Error(), "the message is unchanged")
 }
@@ -109,7 +109,7 @@ func TestGetLease_LeaseNotAcquired(t *testing.T) {
 	scripter.setResult(cp.getLeaseScript, "LEASE_NOT_ACQUIRED:current lease timeout not yet expired", nil)
 
 	shard := newShard("shard-001")
-	err := cp.GetLease(shard, "worker-2")
+	err := cp.GetLease(t.Context(), shard, "worker-2")
 	require.Error(t, err)
 	assert.True(t, errors.As(err, &chk.ErrLeaseNotAcquired{}))
 }
@@ -122,7 +122,7 @@ func TestGetLease_ScriptError(t *testing.T) {
 	scripter.setResult(cp.getLeaseScript, nil, errors.New("redis down"))
 
 	shard := newShard("shard-001")
-	err := cp.GetLease(shard, "worker-1")
+	err := cp.GetLease(t.Context(), shard, "worker-1")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "getLease script error")
 }
@@ -136,7 +136,7 @@ func TestCheckpointSequence_Success(t *testing.T) {
 
 	shard := newShard("shard-001")
 	shard.SetCheckpoint("seq-123")
-	require.NoError(t, cp.CheckpointSequence(shard))
+	require.NoError(t, cp.CheckpointSequence(t.Context(), shard))
 }
 
 func TestCheckpointSequence_NotTheLeaseOwner(t *testing.T) {
@@ -144,7 +144,7 @@ func TestCheckpointSequence_NotTheLeaseOwner(t *testing.T) {
 	cp := newTestCheckpointer(newMockRedisClient(), scripter)
 	scripter.setResult(cp.checkpointScript, "CONDITIONAL_CHECK_FAILED:not the lease owner", nil)
 
-	err := cp.CheckpointSequence(newShard("shard-001"))
+	err := cp.CheckpointSequence(t.Context(), newShard("shard-001"))
 	require.ErrorAs(t, err, &chk.ErrLeaseNotAcquired{})
 }
 
@@ -153,7 +153,7 @@ func TestCheckpointSequence_ScriptError(t *testing.T) {
 	cp := newTestCheckpointer(newMockRedisClient(), scripter)
 	scripter.setResult(cp.checkpointScript, nil, errors.New("write error"))
 
-	err := cp.CheckpointSequence(newShard("shard-001"))
+	err := cp.CheckpointSequence(t.Context(), newShard("shard-001"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "checkpoint sequence failed")
 }
@@ -170,7 +170,7 @@ func TestFetchCheckpoint_Success(t *testing.T) {
 	}
 
 	shard := newShard("shard-001")
-	err := cp.FetchCheckpoint(shard)
+	err := cp.FetchCheckpoint(t.Context(), shard)
 	require.NoError(t, err)
 	assert.Equal(t, "seq-789", shard.GetCheckpoint())
 	assert.Equal(t, "worker-2", shard.GetLeaseOwner())
@@ -181,7 +181,7 @@ func TestFetchCheckpoint_NotFound(t *testing.T) {
 	cp := newTestCheckpointer(mock, newMockScripter())
 
 	shard := newShard("shard-001")
-	err := cp.FetchCheckpoint(shard)
+	err := cp.FetchCheckpoint(t.Context(), shard)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, chk.ErrSequenceIDNotFound))
 }
@@ -194,7 +194,7 @@ func TestRemoveLeaseInfo_Success(t *testing.T) {
 	mock.data[key] = map[string]string{"ShardID": "shard-001"}
 	mock.sets[cp.registryKey()] = map[string]bool{"shard-001": true}
 
-	err := cp.RemoveLeaseInfo("shard-001")
+	err := cp.RemoveLeaseInfo(t.Context(), "shard-001")
 	require.NoError(t, err)
 	assert.Nil(t, mock.data[key])
 	assert.False(t, mock.sets[cp.registryKey()]["shard-001"])
@@ -207,7 +207,7 @@ func TestRemoveLeaseOwner_Success(t *testing.T) {
 
 	scripter.setResult(cp.removeLeaseOwnerScript, "OK", nil)
 
-	err := cp.RemoveLeaseOwner("shard-001")
+	err := cp.RemoveLeaseOwner(t.Context(), "shard-001")
 	require.NoError(t, err)
 }
 
@@ -218,7 +218,7 @@ func TestRemoveLeaseOwner_ConditionalFail(t *testing.T) {
 
 	scripter.setResult(cp.removeLeaseOwnerScript, "CONDITIONAL_CHECK_FAILED:owner mismatch", nil)
 
-	err := cp.RemoveLeaseOwner("shard-001")
+	err := cp.RemoveLeaseOwner(t.Context(), "shard-001")
 	require.Error(t, err)
 	assert.True(t, errors.As(err, &chk.ErrLeaseNotAcquired{}))
 }
@@ -230,7 +230,7 @@ func TestGetLeaseOwner_Success(t *testing.T) {
 	key := cp.shardKey("shard-001")
 	mock.data[key] = map[string]string{chk.LeaseOwnerKey: "worker-3"}
 
-	owner, err := cp.GetLeaseOwner("shard-001")
+	owner, err := cp.GetLeaseOwner(t.Context(), "shard-001")
 	require.NoError(t, err)
 	assert.Equal(t, "worker-3", owner)
 }
@@ -239,7 +239,7 @@ func TestGetLeaseOwner_NotFound(t *testing.T) {
 	mock := newMockRedisClient()
 	cp := newTestCheckpointer(mock, newMockScripter())
 
-	owner, err := cp.GetLeaseOwner("shard-001")
+	owner, err := cp.GetLeaseOwner(t.Context(), "shard-001")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, chk.ErrNoLeaseOwner))
 	assert.Equal(t, "", owner)
@@ -270,7 +270,7 @@ func TestListActiveWorkers(t *testing.T) {
 		"shard-002": newShard("shard-002"),
 	}
 
-	workers, err := cp.ListActiveWorkers(shardStatus)
+	workers, err := cp.ListActiveWorkers(t.Context(), shardStatus)
 	require.NoError(t, err)
 	assert.Len(t, workers, 2)
 	assert.Len(t, workers["worker-1"], 1)
@@ -295,7 +295,7 @@ func TestListActiveWorkers_SkipsShardEnd(t *testing.T) {
 
 	shardStatus := map[string]*par.ShardStatus{"shard-001": shard}
 
-	workers, err := cp.ListActiveWorkers(shardStatus)
+	workers, err := cp.ListActiveWorkers(t.Context(), shardStatus)
 	require.NoError(t, err)
 	assert.Len(t, workers, 0)
 }
@@ -311,7 +311,7 @@ func TestListActiveWorkers_ThrottledSync(t *testing.T) {
 
 	shardStatus := map[string]*par.ShardStatus{"shard-001": shard}
 
-	workers, err := cp.ListActiveWorkers(shardStatus)
+	workers, err := cp.ListActiveWorkers(t.Context(), shardStatus)
 	require.NoError(t, err)
 	assert.Len(t, workers, 1)
 	assert.Len(t, workers["worker-1"], 1)
@@ -332,7 +332,7 @@ func TestClaimShard_Success(t *testing.T) {
 	scripter.setResult(cp.claimShardScript, "OK", nil)
 
 	shard := newShard("shard-001")
-	err := cp.ClaimShard(shard, "worker-2")
+	err := cp.ClaimShard(t.Context(), shard, "worker-2")
 	require.NoError(t, err)
 }
 
@@ -351,7 +351,7 @@ func TestClaimShard_ConditionalFail(t *testing.T) {
 	scripter.setResult(cp.claimShardScript, "CONDITIONAL_CHECK_FAILED:claim already exists", nil)
 
 	shard := newShard("shard-001")
-	err := cp.ClaimShard(shard, "worker-2")
+	err := cp.ClaimShard(t.Context(), shard, "worker-2")
 	require.Error(t, err)
 	assert.True(t, errors.As(err, &chk.ErrLeaseNotAcquired{}))
 }
@@ -378,7 +378,7 @@ func TestSyncLeases(t *testing.T) {
 		"shard-002": newShard("shard-002"),
 	}
 
-	err := cp.syncLeases(shardStatus)
+	err := cp.syncLeases(t.Context(), shardStatus)
 	require.NoError(t, err)
 
 	assert.Equal(t, "worker-A", shardStatus["shard-001"].GetLeaseOwner())
@@ -457,7 +457,7 @@ func TestInit_InvalidURL(t *testing.T) {
 	cp := NewRedisCheckpoint(kclConfig, RedisConfig{
 		Address: "redis://bad:url:format",
 	})
-	err := cp.Init()
+	err := cp.Init(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "redis client creation failed")
 }
@@ -491,7 +491,7 @@ func TestFetchCheckpoint_WithLeaseTimeout(t *testing.T) {
 	}
 
 	shard := newShard("shard-001")
-	err := cp.FetchCheckpoint(shard)
+	err := cp.FetchCheckpoint(t.Context(), shard)
 	require.NoError(t, err)
 
 	fetchedTimeout := shard.GetLeaseTimeout()
@@ -503,7 +503,7 @@ func TestRemoveLeaseInfo_DelError(t *testing.T) {
 	mock.delErr = errors.New("delete error")
 	cp := newTestCheckpointer(mock, newMockScripter())
 
-	err := cp.RemoveLeaseInfo("shard-001")
+	err := cp.RemoveLeaseInfo(t.Context(), "shard-001")
 	require.Error(t, err)
 	assert.Equal(t, "delete error", err.Error())
 }
@@ -521,7 +521,7 @@ func TestListActiveWorkers_SkipsUnassignedShard(t *testing.T) {
 	free := newShard("shard-002")
 	free.SetCheckpoint("seq-200")
 
-	workers, err := cp.ListActiveWorkers(map[string]*par.ShardStatus{"shard-001": owned, "shard-002": free})
+	workers, err := cp.ListActiveWorkers(t.Context(), map[string]*par.ShardStatus{"shard-001": owned, "shard-002": free})
 	require.NoError(t, err)
 	assert.Len(t, workers, 1)
 	assert.Len(t, workers["worker-1"], 1)
@@ -540,7 +540,7 @@ func TestFetchCheckpoint_NoCheckpointStillReadsLeaseOwner(t *testing.T) {
 	}
 
 	shard := newShard("shard-001")
-	err := cp.FetchCheckpoint(shard)
+	err := cp.FetchCheckpoint(t.Context(), shard)
 	assert.True(t, errors.Is(err, chk.ErrSequenceIDNotFound))
 	assert.Equal(t, "worker-2", shard.GetLeaseOwner())
 	assert.True(t, timeout.Equal(shard.GetLeaseTimeout()))
@@ -559,7 +559,7 @@ func TestSyncLeases_ClearsReleasedOwner(t *testing.T) {
 	shard := newShard("shard-001")
 	shard.SetLeaseOwner("worker-gone")
 
-	require.NoError(t, cp.syncLeases(map[string]*par.ShardStatus{"shard-001": shard}))
+	require.NoError(t, cp.syncLeases(t.Context(), map[string]*par.ShardStatus{"shard-001": shard}))
 	assert.Equal(t, "", shard.GetLeaseOwner())
 	assert.Equal(t, "seq-100", shard.GetCheckpoint())
 }
@@ -578,7 +578,7 @@ func TestSyncLeases_KeepsOwnLease(t *testing.T) {
 	shard := newShard("shard-001")
 	shard.SetLeaseOwner("worker-1") // newTestConfig's worker ID
 
-	require.NoError(t, cp.syncLeases(map[string]*par.ShardStatus{"shard-001": shard}))
+	require.NoError(t, cp.syncLeases(t.Context(), map[string]*par.ShardStatus{"shard-001": shard}))
 	assert.Equal(t, "worker-1", shard.GetLeaseOwner())
 }
 
@@ -604,7 +604,7 @@ func TestSyncLeases_DoesNotRestoreOwnReleasedLease(t *testing.T) {
 	stale := newShard("shard-002")
 	stale.SetLeaseOwner("worker-gone")
 
-	require.NoError(t, cp.syncLeases(map[string]*par.ShardStatus{"shard-001": released, "shard-002": stale}))
+	require.NoError(t, cp.syncLeases(t.Context(), map[string]*par.ShardStatus{"shard-001": released, "shard-002": stale}))
 	assert.Equal(t, "", released.GetLeaseOwner())
 	assert.Equal(t, "", stale.GetLeaseOwner())
 	assert.Equal(t, "seq-100", released.GetCheckpoint())
@@ -620,7 +620,7 @@ func TestFetchCheckpoint_DoesNotRestoreOwnReleasedLease(t *testing.T) {
 	}
 
 	shard := newShard("shard-001")
-	require.NoError(t, cp.FetchCheckpoint(shard))
+	require.NoError(t, cp.FetchCheckpoint(t.Context(), shard))
 	assert.Equal(t, "", shard.GetLeaseOwner())
 	assert.Equal(t, "seq-100", shard.GetCheckpoint())
 }
@@ -638,7 +638,7 @@ func TestFetchCheckpoint_KeepsOwnLease(t *testing.T) {
 
 	shard := newShard("shard-001")
 	shard.SetLeaseOwner("worker-1")
-	require.NoError(t, cp.FetchCheckpoint(shard))
+	require.NoError(t, cp.FetchCheckpoint(t.Context(), shard))
 	assert.Equal(t, "worker-1", shard.GetLeaseOwner())
 }
 
@@ -659,24 +659,24 @@ func TestClaimRequestInMemoryFollowsASteal(t *testing.T) {
 	}
 	shard := newShard("shard-001")
 
-	require.NoError(t, cp.FetchCheckpoint(shard))
+	require.NoError(t, cp.FetchCheckpoint(t.Context(), shard))
 	assert.Equal(t, "", shard.GetClaimRequest(), "fetch: no claim yet")
 
 	scripter.setResult(cp.claimShardScript, "OK", nil)
-	require.NoError(t, cp.ClaimShard(shard, "worker-1"))
+	require.NoError(t, cp.ClaimShard(t.Context(), shard, "worker-1"))
 	mock.data[key][chk.ClaimRequestKey] = "worker-1" // what claimShardScript writes
 	assert.Equal(t, "worker-1", shard.GetClaimRequest(), "claim: set on success")
 
-	require.NoError(t, cp.FetchCheckpoint(shard))
+	require.NoError(t, cp.FetchCheckpoint(t.Context(), shard))
 	assert.Equal(t, "worker-1", shard.GetClaimRequest(), "fetch: read from the hash")
 
 	scripter.setResult(cp.getLeaseScript, "OK", nil)
-	require.NoError(t, cp.GetLease(shard, "worker-1"))
+	require.NoError(t, cp.GetLease(t.Context(), shard, "worker-1"))
 	mock.data[key][chk.LeaseOwnerKey] = "worker-1" // what getLeaseScript writes
 	delete(mock.data[key], chk.ClaimRequestKey)    // and removes
 	assert.Equal(t, "", shard.GetClaimRequest(), "lease: cleared once the steal is complete")
 
-	require.NoError(t, cp.FetchCheckpoint(shard))
+	require.NoError(t, cp.FetchCheckpoint(t.Context(), shard))
 	assert.Equal(t, "", shard.GetClaimRequest(), "fetch: the hash has no claim any more")
 }
 
@@ -692,7 +692,7 @@ func TestClaimShard_ConditionalFailLeavesNoClaimInMemory(t *testing.T) {
 	scripter.setResult(cp.claimShardScript, "CONDITIONAL_CHECK_FAILED:already claimed", nil)
 
 	shard := newShard("shard-001")
-	require.Error(t, cp.ClaimShard(shard, "worker-1"))
+	require.Error(t, cp.ClaimShard(t.Context(), shard, "worker-1"))
 	assert.Equal(t, "", shard.GetClaimRequest())
 }
 
@@ -712,7 +712,7 @@ func TestSyncLeases_RefreshesClaimRequest(t *testing.T) {
 	claimed, unclaimed := newShard("claimed"), newShard("unclaimed")
 	unclaimed.SetClaimRequest("thief") // stale: the claim is gone from the hash
 
-	require.NoError(t, cp.syncLeases(map[string]*par.ShardStatus{"claimed": claimed, "unclaimed": unclaimed}))
+	require.NoError(t, cp.syncLeases(t.Context(), map[string]*par.ShardStatus{"claimed": claimed, "unclaimed": unclaimed}))
 	assert.Equal(t, "thief", claimed.GetClaimRequest())
 	assert.Equal(t, "", unclaimed.GetClaimRequest())
 }

@@ -31,18 +31,26 @@ package cloudwatch
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	cwatch "github.com/aws/aws-sdk-go-v2/service/cloudwatch"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/ODudek/go-kcl/logger"
 )
 
 // DefaultCloudwatchMetricsBufferDuration Buffer metrics for at most this long before publishing to CloudWatch.
 const DefaultCloudwatchMetricsBufferDuration = 10 * time.Second
+
+// putMetricDataTimeout bounds a PutMetricData call, with the SDK's retries. The
+// metrics of a shard are locked meanwhile, so a call that hangs would block its
+// consumer, and the worker's shutdown. Metrics that couldn't be sent are kept for
+// the next flush.
+const putMetricDataTimeout = 5 * time.Second
 
 type MonitoringService struct {
 	appName     string
@@ -143,6 +151,9 @@ func (cw *MonitoringService) eventloop() {
 	}
 }
 
+// flushShard sends the metrics of one shard. It returns false when CloudWatch
+// couldn't be reached: the other shards would only wait as long, one after
+// another, and hold up a shutdown.
 func (cw *MonitoringService) flushShard(shard string, metric *cloudWatchMetrics) bool {
 	metric.Lock()
 	defaultDimensions := []types.Dimension{
@@ -246,7 +257,9 @@ func (cw *MonitoringService) flushShard(shard string, metric *cloudWatchMetrics)
 	}
 
 	// Publish metrics data to cloud watch
-	_, err := cw.svc.PutMetricData(context.TODO(), &cwatch.PutMetricDataInput{
+	ctx, cancel := context.WithTimeout(context.Background(), putMetricDataTimeout)
+	defer cancel()
+	_, err := cw.svc.PutMetricData(ctx, &cwatch.PutMetricDataInput{
 		Namespace:  aws.String(cw.appName),
 		MetricData: data,
 	})
@@ -263,7 +276,8 @@ func (cw *MonitoringService) flushShard(shard string, metric *cloudWatchMetrics)
 	}
 
 	metric.Unlock()
-	return true
+	var response *smithyhttp.ResponseError
+	return err == nil || errors.As(err, &response) && response.HTTPStatusCode() != 0
 }
 
 func (cw *MonitoringService) flush() error {

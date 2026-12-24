@@ -203,7 +203,7 @@ func (e *env) checkpointer(cfg *config.KinesisClientLibConfiguration, w *wire) c
 func (e *env) startWorker(o workerOptions) *kclWorker {
 	e.t.Helper()
 	w := e.newWorker(o)
-	if err := w.Start(); err != nil {
+	if err := w.Start(e.t.Context()); err != nil {
 		e.t.Fatalf("start worker %s: %v", o.id, err)
 	}
 	return w
@@ -269,15 +269,11 @@ func (unsharedDecoder) DeserializeInitialResponse(schema *smithy.Schema, r io.Re
 func (w *kclWorker) shutdown() {
 	w.t.Helper()
 	w.once.Do(func() {
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			w.Shutdown()
-		}()
-		select {
-		case <-done:
-		case <-time.After(patience):
-			w.t.Errorf("worker %s did not shut down within %s", w.id, patience)
+		// Not the context of the test, which is done when its cleanups run.
+		ctx, cancel := context.WithTimeout(context.Background(), patience)
+		defer cancel()
+		if err := w.Shutdown(ctx); err != nil {
+			w.t.Errorf("worker %s did not shut down within %s: %v", w.id, patience, err)
 		}
 	})
 }
@@ -298,7 +294,7 @@ func (e *env) leaseOwners() map[string]string {
 	}
 	owners := map[string]string{}
 	for _, id := range e.openShards() {
-		owner, err := e.observer.GetLeaseOwner(id)
+		owner, err := e.observer.GetLeaseOwner(e.t.Context(), id)
 		if err != nil && err != chk.ErrNoLeaseOwner {
 			e.t.Fatalf("GetLeaseOwner(%s): %v", id, err)
 		}

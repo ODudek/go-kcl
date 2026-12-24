@@ -106,7 +106,7 @@ func (c *RedisCheckpoint) registryKey() string {
 }
 
 // Init initialises the Redis connection and verifies connectivity.
-func (c *RedisCheckpoint) Init() error {
+func (c *RedisCheckpoint) Init(ctx context.Context) error {
 	c.log.Infof("Creating Redis session for table %s", c.tableName)
 
 	if c.client == nil {
@@ -118,7 +118,7 @@ func (c *RedisCheckpoint) Init() error {
 		c.scripter = client
 	}
 
-	if err := c.client.Ping(context.Background()).Err(); err != nil {
+	if err := c.client.Ping(ctx).Err(); err != nil {
 		return fmt.Errorf("redis ping failed: %w", err)
 	}
 
@@ -129,6 +129,10 @@ func (c *RedisCheckpoint) Init() error {
 // If Address looks like a URL (redis:// or rediss://), it is parsed automatically.
 // The rediss:// scheme enables TLS. The explicit TLS field acts as an override
 // on top of a plain host:port address.
+//
+// ContextTimeoutEnabled makes a command end at the deadline of its context.
+// Without it go-redis only checks the context between attempts, and waits for
+// each reply for the client's read timeout.
 func createRedisClient(cfg RedisConfig) (*redis.Client, error) {
 	if strings.HasPrefix(cfg.Address, "redis://") || strings.HasPrefix(cfg.Address, "rediss://") {
 		opts, err := redis.ParseURL(cfg.Address)
@@ -144,6 +148,7 @@ func createRedisClient(cfg RedisConfig) (*redis.Client, error) {
 		if cfg.TLS && opts.TLSConfig == nil {
 			opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 		}
+		opts.ContextTimeoutEnabled = true
 		return redis.NewClient(opts), nil
 	}
 
@@ -151,6 +156,8 @@ func createRedisClient(cfg RedisConfig) (*redis.Client, error) {
 		Addr:     cfg.Address,
 		Password: cfg.Password,
 		DB:       cfg.DB,
+
+		ContextTimeoutEnabled: true,
 	}
 	if cfg.TLS {
 		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
@@ -159,7 +166,7 @@ func createRedisClient(cfg RedisConfig) (*redis.Client, error) {
 }
 
 // GetLease attempts to gain a lock on the given shard.
-func (c *RedisCheckpoint) GetLease(shard *par.ShardStatus, newAssignTo string) error {
+func (c *RedisCheckpoint) GetLease(ctx context.Context, shard *par.ShardStatus, newAssignTo string) error {
 	newLeaseTimeout := time.Now().Add(time.Duration(c.leaseDuration) * time.Millisecond).UTC()
 	newLeaseTimeoutString := newLeaseTimeout.Format(time.RFC3339Nano)
 	nowUTC := time.Now().UTC().Format(time.RFC3339Nano)
@@ -189,7 +196,7 @@ func (c *RedisCheckpoint) GetLease(shard *par.ShardStatus, newAssignTo string) e
 		parentShardId,
 	}
 
-	result, err := c.getLeaseScript.Run(context.Background(), c.scripter, keys, args...).Result()
+	result, err := c.getLeaseScript.Run(ctx, c.scripter, keys, args...).Result()
 	if err != nil {
 		return fmt.Errorf("getLease script error: %w", err)
 	}
@@ -226,11 +233,11 @@ func (c *RedisCheckpoint) GetLease(shard *par.ShardStatus, newAssignTo string) e
 // a worker that has lost the shard gets ErrLeaseNotAcquired, so it can't write
 // its checkpoint over the new owner's or put itself back as the owner. The
 // lease owner, lease timeout and a pending claim are left as they are.
-func (c *RedisCheckpoint) CheckpointSequence(shard *par.ShardStatus) error {
+func (c *RedisCheckpoint) CheckpointSequence(ctx context.Context, shard *par.ShardStatus) error {
 	keys := []string{c.shardKey(shard.ID), c.registryKey()}
 	args := []interface{}{c.kclConfig.WorkerID, shard.ID, shard.GetCheckpoint(), shard.ParentShardId}
 
-	result, err := c.checkpointScript.Run(context.Background(), c.scripter, keys, args...).Result()
+	result, err := c.checkpointScript.Run(ctx, c.scripter, keys, args...).Result()
 	if err != nil {
 		return fmt.Errorf("checkpoint sequence failed: %w", err)
 	}
@@ -249,8 +256,8 @@ func (c *RedisCheckpoint) CheckpointSequence(shard *par.ShardStatus) error {
 }
 
 // FetchCheckpoint retrieves the checkpoint for the given shard.
-func (c *RedisCheckpoint) FetchCheckpoint(shard *par.ShardStatus) error {
-	data, err := c.client.HGetAll(context.Background(), c.shardKey(shard.ID)).Result()
+func (c *RedisCheckpoint) FetchCheckpoint(ctx context.Context, shard *par.ShardStatus) error {
+	data, err := c.client.HGetAll(ctx, c.shardKey(shard.ID)).Result()
 	if err != nil {
 		return fmt.Errorf("fetch checkpoint failed: %w", err)
 	}
@@ -283,14 +290,18 @@ func (c *RedisCheckpoint) FetchCheckpoint(shard *par.ShardStatus) error {
 }
 
 // RemoveLeaseInfo removes all lease info for a shard (shard no longer exists).
-func (c *RedisCheckpoint) RemoveLeaseInfo(shardID string) error {
-	if err := c.client.Del(context.Background(), c.shardKey(shardID)).Err(); err != nil {
-		c.log.Errorf("Error in removing lease info for shard: %s, Error: %+v", shardID, err)
+func (c *RedisCheckpoint) RemoveLeaseInfo(ctx context.Context, shardID string) error {
+	if err := c.client.Del(ctx, c.shardKey(shardID)).Err(); err != nil {
+		if ctx.Err() == nil {
+			c.log.Errorf("Error in removing lease info for shard: %s, Error: %+v", shardID, err)
+		}
 		return err
 	}
 
-	if err := c.client.SRem(context.Background(), c.registryKey(), shardID).Err(); err != nil {
-		c.log.Errorf("Error removing shard from registry: %s, Error: %+v", shardID, err)
+	if err := c.client.SRem(ctx, c.registryKey(), shardID).Err(); err != nil {
+		if ctx.Err() == nil {
+			c.log.Errorf("Error removing shard from registry: %s, Error: %+v", shardID, err)
+		}
 		return err
 	}
 
@@ -299,11 +310,11 @@ func (c *RedisCheckpoint) RemoveLeaseInfo(shardID string) error {
 }
 
 // RemoveLeaseOwner conditionally removes the lease owner if it matches this worker.
-func (c *RedisCheckpoint) RemoveLeaseOwner(shardID string) error {
+func (c *RedisCheckpoint) RemoveLeaseOwner(ctx context.Context, shardID string) error {
 	keys := []string{c.shardKey(shardID)}
 	args := []interface{}{c.kclConfig.WorkerID}
 
-	result, err := c.removeLeaseOwnerScript.Run(context.Background(), c.scripter, keys, args...).Result()
+	result, err := c.removeLeaseOwnerScript.Run(ctx, c.scripter, keys, args...).Result()
 	if err != nil {
 		return fmt.Errorf("removeLeaseOwner script error: %w", err)
 	}
@@ -322,8 +333,8 @@ func (c *RedisCheckpoint) RemoveLeaseOwner(shardID string) error {
 }
 
 // GetLeaseOwner returns the current lease owner for a shard.
-func (c *RedisCheckpoint) GetLeaseOwner(shardID string) (string, error) {
-	data, err := c.client.HGetAll(context.Background(), c.shardKey(shardID)).Result()
+func (c *RedisCheckpoint) GetLeaseOwner(ctx context.Context, shardID string) (string, error) {
+	data, err := c.client.HGetAll(ctx, c.shardKey(shardID)).Result()
 	if err != nil {
 		return "", fmt.Errorf("get lease owner failed: %w", err)
 	}
@@ -337,8 +348,8 @@ func (c *RedisCheckpoint) GetLeaseOwner(shardID string) (string, error) {
 }
 
 // ListActiveWorkers returns a map of workers to their assigned shards.
-func (c *RedisCheckpoint) ListActiveWorkers(shardStatus map[string]*par.ShardStatus) (map[string][]*par.ShardStatus, error) {
-	if err := c.syncLeases(shardStatus); err != nil {
+func (c *RedisCheckpoint) ListActiveWorkers(ctx context.Context, shardStatus map[string]*par.ShardStatus) (map[string][]*par.ShardStatus, error) {
+	if err := c.syncLeases(ctx, shardStatus); err != nil {
 		return nil, err
 	}
 
@@ -361,8 +372,8 @@ func (c *RedisCheckpoint) ListActiveWorkers(shardStatus map[string]*par.ShardSta
 }
 
 // ClaimShard places a claim request on a shard to signal a steal attempt.
-func (c *RedisCheckpoint) ClaimShard(shard *par.ShardStatus, claimID string) error {
-	err := c.FetchCheckpoint(shard)
+func (c *RedisCheckpoint) ClaimShard(ctx context.Context, shard *par.ShardStatus, claimID string) error {
+	err := c.FetchCheckpoint(ctx, shard)
 	if err != nil && !errors.Is(err, chk.ErrSequenceIDNotFound) {
 		return err
 	}
@@ -381,7 +392,7 @@ func (c *RedisCheckpoint) ClaimShard(shard *par.ShardStatus, claimID string) err
 		shard.ParentShardId,
 	}
 
-	result, err := c.claimShardScript.Run(context.Background(), c.scripter, keys, args...).Result()
+	result, err := c.claimShardScript.Run(ctx, c.scripter, keys, args...).Result()
 	if err != nil {
 		return fmt.Errorf("claimShard script error: %w", err)
 	}
@@ -401,7 +412,7 @@ func (c *RedisCheckpoint) ClaimShard(shard *par.ShardStatus, claimID string) err
 }
 
 // syncLeases fetches all shard data from Redis and updates the in-memory ShardStatus map.
-func (c *RedisCheckpoint) syncLeases(shardStatus map[string]*par.ShardStatus) error {
+func (c *RedisCheckpoint) syncLeases(ctx context.Context, shardStatus map[string]*par.ShardStatus) error {
 	syncInterval := time.Duration(c.kclConfig.LeaseSyncingTimeIntervalMillis) * time.Millisecond
 	if c.lastLeaseSync.Add(syncInterval).After(time.Now()) {
 		return nil
@@ -409,7 +420,7 @@ func (c *RedisCheckpoint) syncLeases(shardStatus map[string]*par.ShardStatus) er
 
 	c.lastLeaseSync = time.Now()
 
-	shardIDs, err := c.client.SMembers(context.Background(), c.registryKey()).Result()
+	shardIDs, err := c.client.SMembers(ctx, c.registryKey()).Result()
 	if err != nil {
 		c.log.Debugf("Error fetching shard registry: %+v", err)
 		return err
@@ -420,8 +431,11 @@ func (c *RedisCheckpoint) syncLeases(shardStatus map[string]*par.ShardStatus) er
 	}
 
 	for _, sid := range shardIDs {
-		data, err := c.client.HGetAll(context.Background(), c.shardKey(sid)).Result()
+		data, err := c.client.HGetAll(ctx, c.shardKey(sid)).Result()
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			continue
 		}
 

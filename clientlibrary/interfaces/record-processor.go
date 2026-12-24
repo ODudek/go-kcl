@@ -35,6 +35,8 @@ type (
 		// greater than the last checkpointed position.
 		// If an error is returned, the shard consumer will stop advancing the iterator
 		// and retry the same batch of records from the last checkpoint.
+		// The library can't interrupt it: use ProcessRecordsInput.Context for calls
+		// that may block, or a stuck one holds the shard, and a shutdown, up.
 		ProcessRecords(processRecordsInput *ProcessRecordsInput) error
 
 		// Shutdown is called when the record processor is no longer needed.

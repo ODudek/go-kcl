@@ -22,6 +22,8 @@ Most tests run on DynamoDB and Redis, each with polling and with enhanced fan-ou
 | Test | Checks |
 |---|---|
 | `TestResumeFromCheckpoint` | a new worker goes on after the last checkpoint: nothing lost, nothing read twice |
+| `TestRunUntilCancelled` | cancelling the context of `Run` lets the batch in progress finish and frees the lease |
+| `TestStreamARN` | a stream identified by its ARN |
 | `TestDeaggregatesKPLRecords` | records aggregated by the KPL arrive as user records |
 | `TestReshardWhileConsuming` | a split and a merge in the middle of a batch, from `TRIM_HORIZON` and `LATEST`, with records on the children before the worker knows them |
 | `TestChildWaitsForParentWithoutCheckpoint` | a child waits for a parent that has not checkpointed yet |
