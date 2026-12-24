@@ -22,9 +22,14 @@ package interfaces
 type (
 	// IPreparedCheckpointer represents a checkpoint that has been prepared but not
 	// yet committed. This allows decoupling checkpoint preparation from persistence.
+	//
+	// The preparation is kept in memory only. Unlike the Java KCL, it is not written
+	// to the lease table: it is lost if the worker stops before committing it, and the
+	// next owner of the shard starts from the last committed checkpoint.
 	IPreparedCheckpointer interface {
 		// GetPendingCheckpoint returns the sequence number for the prepared checkpoint,
-		// or nil if no checkpoint is pending.
+		// or nil if no checkpoint is pending. A checkpoint prepared at SHARD_END has the
+		// sequence number "SHARD_END".
 		GetPendingCheckpoint() *ExtendedSequenceNumber
 
 		// Checkpoint persists the prepared checkpoint, making it durable.
@@ -47,6 +52,9 @@ type (
 		// PrepareCheckpoint creates a pending checkpoint at the provided sequence number
 		// without committing it immediately. Returns an IPreparedCheckpointer that
 		// can be committed later via its Checkpoint method.
+		// Pass nil to prepare a checkpoint at SHARD_END, as with Checkpoint.
+		//
+		// The pending checkpoint is held in memory only, not persisted in the lease table.
 		PrepareCheckpoint(sequenceNumber *string) (IPreparedCheckpointer, error)
 	}
 )
