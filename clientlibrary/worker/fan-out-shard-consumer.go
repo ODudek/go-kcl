@@ -22,9 +22,10 @@ package worker
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"math/big"
 	"sync"
 	"time"
 
@@ -403,7 +404,11 @@ func (s *shardSubscription) backoff() time.Duration {
 		delay *= 2
 	}
 	delay = min(delay, maxSubscribeBackoff)
-	return delay/2 + rand.N(delay/2+1)
+	jitter, err := rand.Int(rand.Reader, big.NewInt(int64(delay/2)+1))
+	if err != nil {
+		return delay
+	}
+	return delay/2 + time.Duration(jitter.Int64())
 }
 
 // advance moves the position past an event that has been processed. The
