@@ -1,0 +1,166 @@
+package integration
+
+import (
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ODudek/go-kcl/clientlibrary/config"
+	kcl "github.com/ODudek/go-kcl/clientlibrary/interfaces"
+)
+
+// A worker is cut off from AWS and Redis: it can neither renew nor release
+// its leases, nor tell anyone. Once they expire another worker takes its
+// shards and goes on from the last checkpoints, so nothing is lost.
+func TestFailover(t *testing.T) {
+	t.Parallel()
+	forEach(t, all, func(t *testing.T, s setup) {
+		e := newEnv(t, s, 2)
+		var behind atomic.Bool // the first worker does not checkpoint any more
+		first := e.startWorker(workerOptions{
+			id: "first", config: shortLease, processor: processorOptions{skipCheckpoint: behind.Load},
+		})
+		done := e.put(3)
+		e.awaitDelivery("first", done)
+		e.awaitCheckpoint()
+
+		// The second worker stands by: the first one holds every lease.
+		e.startWorker(workerOptions{id: "second", config: func(cfg *config.KinesisClientLibConfiguration) {
+			shortLease(cfg)
+			cfg.WithShardSyncIntervalMillis(200)
+		}})
+
+		behind.Store(true)
+		inProgress := e.put(3)
+		e.awaitDelivery("first", inProgress)
+		first.wire.cutOff()
+		unread := e.put(3)
+
+		e.awaitDelivery("second", inProgress)
+		e.awaitDelivery("second", unread)
+		e.checkDelivery()
+		redelivered := map[string]bool{}
+		for _, r := range e.rec.delivered("second") {
+			redelivered[r.data] = true
+		}
+		for _, r := range done {
+			if redelivered[r.data] {
+				t.Errorf("record %s was checkpointed by the first worker and delivered to the second", r.data)
+			}
+		}
+	})
+}
+
+// A second worker joins one that holds every shard and takes over half of
+// them, while records keep coming. None is lost.
+func TestLeaseStealing(t *testing.T) {
+	t.Parallel()
+	forEach(t, polling, func(t *testing.T, s setup) {
+		e := newEnv(t, s, 4)
+		stealing := func(cfg *config.KinesisClientLibConfiguration) {
+			cfg.WithLeaseStealing(true).
+				WithLeaseStealingIntervalMillis(400).
+				WithLeaseSyncingIntervalMillis(200).
+				WithLeaseRefreshWaitTime(400)
+		}
+		first := e.startWorker(workerOptions{id: "first", config: stealing})
+		e.awaitDelivery("first", e.put(2))
+
+		second := e.startWorker(workerOptions{id: "second", config: stealing})
+		var evenSince time.Time
+		e.await("each worker to hold two shards, for a second", func() bool {
+			e.put(1)
+			held := map[string]int{}
+			for _, owner := range e.leaseOwners() {
+				held[owner]++
+			}
+			if held["first"] != 2 || held["second"] != 2 {
+				evenSince = time.Time{}
+				return false
+			}
+			if evenSince.IsZero() {
+				evenSince = time.Now()
+			}
+			return time.Since(evenSince) > time.Second
+		})
+		e.awaitDelivery("", e.put(2))
+		first.shutdown()
+		second.shutdown()
+
+		e.checkDelivery()
+		e.checkNoRedelivery()
+		if len(e.rec.delivered("second")) == 0 {
+			t.Error("the second worker got no records")
+		}
+		if e.rec.find(func(ev event) bool { return ev.worker == "first" && ev.reason == kcl.ZOMBIE }) < 0 {
+			t.Error("the first worker handed no shard over")
+		}
+	})
+}
+
+// A record processor takes longer than the lease lasts. The worker keeps
+// renewing it meanwhile, so another worker that is waiting for a shard does
+// not take it over and process the same records.
+func TestSlowProcessorKeepsItsShard(t *testing.T) {
+	t.Parallel()
+	forEach(t, all, func(t *testing.T, s setup) {
+		e := newEnv(t, s, 1)
+		shard := e.openShards()
+		g := newGates()
+		slow := e.startWorker(workerOptions{id: "slow", config: shortLease, processor: processorOptions{onRecords: g.wait}})
+		t.Cleanup(func() { g.open(shard...) })
+		e.awaitDelivery("slow", e.put(1))
+		e.awaitCheckpoint()
+		waiting := e.startWorker(workerOptions{id: "waiting", config: shortLease})
+
+		g.close(shard...)
+		e.put(1)
+		e.await("the processor to be busy", func() bool { return g.allBlocked(shard) })
+		// Watch the lease rather than what the waiting worker is given: with
+		// fan-out Kinesis would refuse it a subscription for a few seconds.
+		for busy := time.Now(); time.Since(busy) < 4*time.Second; time.Sleep(20 * time.Millisecond) {
+			if owner := e.leaseOwners()[shard[0]]; owner != "slow" {
+				t.Fatalf("after %s in ProcessRecords the lease, which lasts 2.5s, belongs to %q",
+					time.Since(busy).Round(100*time.Millisecond), owner)
+			}
+		}
+		g.open(shard...)
+		e.awaitDelivery("slow", e.put(1))
+		waiting.shutdown()
+		slow.shutdown()
+
+		e.checkDelivery()
+		e.checkNoRedelivery()
+		if got := e.rec.delivered("waiting"); len(got) > 0 {
+			t.Errorf("the waiting worker took the shard over and got %d records", len(got))
+		}
+		e.checkShutdownReasons("slow", kcl.REQUESTED)
+	})
+}
+
+// Kinesis ends every fan-out subscription after 5 minutes. The worker
+// subscribes again and goes on after the last record it got.
+func TestFanOutSubscriptionEnds(t *testing.T) {
+	t.Parallel()
+	forEach(t, fanOut, func(t *testing.T, s setup) {
+		e := newEnv(t, s, 2)
+		w := e.startWorker(workerOptions{id: "worker"})
+		e.awaitDelivery("", e.put(2))
+		e.awaitCheckpoint()
+
+		// Kinesis refuses a new subscription within 5 seconds of the last one.
+		time.Sleep(5 * time.Second)
+		subscriptions := w.wire.count("SubscribeToShard")
+		w.wire.endStreams()
+		e.put(2)
+		e.awaitDelivery("", e.sent)
+		w.shutdown()
+
+		if got := w.wire.count("SubscribeToShard") - subscriptions; got != 2 {
+			t.Errorf("%d new subscriptions, want one per shard", got)
+		}
+		e.checkDelivery()
+		e.checkNoRedelivery()
+		e.checkShutdownReasons("worker", kcl.REQUESTED)
+	})
+}

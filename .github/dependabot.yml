@@ -12,6 +12,15 @@ updates:
         patterns:
           - "*"
 
+  - package-ecosystem: gomod
+    directory: /test/integration
+    schedule:
+      interval: weekly
+    groups:
+      integration-tests:
+        patterns:
+          - "*"
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
