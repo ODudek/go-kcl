@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-24
+
+See [Migrating to 1.0](README.md#migrating-to-10).
+
+### Changed (breaking)
+
+- **`Worker.Start` and `Worker.Shutdown` take a `context.Context`, and `Shutdown` returns an error.** The context of `Start` bounds the initialization only. When the context of `Shutdown` ends first, everything in progress is cancelled and it returns the context's error; it used to block forever on a stuck record processor. The lease of a shard still being processed then isn't released but expires, so no other worker reads the shard at the same time.
+- **Every method of `checkpoint.Checkpointer` takes a context as its first parameter**, and so does `worker.NewRecordProcessorCheckpoint`.
+- Looking up the enhanced fan-out consumer fails at once on an error a retry can't fix, such as missing permissions or a stream that doesn't exist. It used to be tried 10 times.
+- A second `Start` on a running worker returns `ErrAlreadyStarted`. A worker that was shut down, or failed to start, can be started again.
+- `DefaultShutdownGraceMillis` is 20000; it was 5000, but nothing used it.
+
+### Added
+
+- **`Worker.Run(ctx)`** starts the worker, consumes until `ctx` is cancelled and shuts down gracefully within `ShutdownGraceMillis` (set with `WithShutdownGraceMillis`, 0 for no limit).
+- **`Context` in `InitializationInput`, `ProcessRecordsInput` and `ShutdownInput`**, for the record processor's own I/O. The one of `ProcessRecords` is cancelled when the lease is lost or the shutdown has run out of time, not when a graceful shutdown or a lease-stealing handover begins. The methods of `IRecordProcessor` don't change.
+- **`WithStreamARN`** identifies the stream by its ARN, which consuming a stream of another AWS account requires. The AWS SDK then uses endpoints of the stream's account, such as `<account>.data-kinesis.<region>.amazonaws.com`, which matters where outgoing traffic is restricted.
+
+### Fixed
+
+- A shutdown no longer waits for the pause between shard syncs or for a read of the lease table.
+- A CloudWatch `PutMetricData` call takes at most 5 seconds. It blocks the consumer of the shard whose metrics it sends.
+- Redis clients that the library builds observe the deadline of a context.
+
+### Removed
+
+- Configuration that never did anything: `TaskBackoffTimeMillis` with `WithTaskBackoffTimeMillis`, `ValidateSequenceNumberBeforeCheckpointing`, `SkipShardSyncAtWorkerInitializationIfLeasesExist` and `CleanupTerminatedShardsBeforeExpiry`, and the constants with their defaults.
+- `checkpoint.ErrShardNotAssigned`, which was never returned.
+
 ## [0.10.0] - 2026-12-24
 
 ### Upgrade notes
