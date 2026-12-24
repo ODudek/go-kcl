@@ -34,7 +34,11 @@ test: build-common ## - execute go test command for unit and mocked tests
 	@ go list ./... | grep -v /test | xargs -I% go test % -v -cover -race
 
 .PHONY: integration-test
-integration-test: ## - execute go test command for integration tests (aws credentials needed)
+integration-test: ## - run the worker against an in-process AWS emulator (no aws credentials, no docker)
+	@ cd test/integration && go test -mod=mod -count=1 -race -parallel 16 -timeout 5m ./...
+
+.PHONY: aws-test
+aws-test: ## - execute go test command for the tests against real AWS (aws credentials needed)
 	@ go test -v -cover -race ./test
 
 .PHONY: scan

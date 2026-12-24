@@ -31,6 +31,10 @@ KDS Java API libraries.
 3. Test
     > `make test`
 
+4. Integration tests, against an [AWS emulator](https://github.com/stratus-emulator/stratus) that runs in the test
+   process (no AWS account, no Docker; see [test/integration](test/integration/README.md))
+    > `make integration-test`
+
 ## Building a Worker
 
 A worker needs a Kinesis client and a checkpointer, both set explicitly; `Start` returns

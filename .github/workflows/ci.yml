@@ -27,6 +27,27 @@ jobs:
       - name: Test
         run: go list ./... | grep -v /test | xargs -I% go test % -v -cover -race
 
+  integration:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: test/integration/go.sum
+
+      # -mod=mod: this module replaces go-kcl with the checkout, so a PR that
+      # bumps a dependency of go-kcl also moves it here. The tests mostly wait,
+      # so more of them than CPUs run at once.
+      - name: Test
+        working-directory: test/integration
+        run: go test -mod=mod -race -parallel 16 -timeout 5m ./...
+
   lint:
     name: Lint & Format
     runs-on: ubuntu-latest
@@ -115,7 +136,7 @@ jobs:
 
   tag:
     name: Auto Tag Release
-    needs: [build, lint, security]
+    needs: [build, integration, lint, security]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
