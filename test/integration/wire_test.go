@@ -28,6 +28,7 @@ type wire struct {
 	down    bool
 	calls   map[string]int
 	held    map[string]chan struct{}
+	waits   map[string]int // the calls that hold is keeping back
 	streams map[*streamBody]struct{}
 }
 
@@ -36,6 +37,7 @@ func newWire() *wire {
 		base:    http.DefaultTransport.(*http.Transport).Clone(),
 		calls:   map[string]int{},
 		held:    map[string]chan struct{}{},
+		waits:   map[string]int{},
 		streams: map[*streamBody]struct{}{},
 	}
 }
@@ -109,6 +111,13 @@ func (w *wire) hold(action string) {
 	}
 }
 
+// waiting is how many calls of the action hold is keeping back.
+func (w *wire) waiting(action string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.waits[action]
+}
+
 func (w *wire) release(action string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -130,10 +139,18 @@ func (w *wire) releaseAll() {
 func (w *wire) waitWhileHeld(ctx context.Context, action string) error {
 	w.mu.Lock()
 	ch := w.held[action]
+	if ch != nil {
+		w.waits[action]++
+	}
 	w.mu.Unlock()
 	if ch == nil {
 		return nil
 	}
+	defer func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.waits[action]--
+	}()
 	select {
 	case <-ch:
 		return nil

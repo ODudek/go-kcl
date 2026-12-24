@@ -248,3 +248,25 @@ func TestLatestOnReshardedStream(t *testing.T) {
 		e.checkNoRedelivery()
 	})
 }
+
+// An application that started at LATEST on a resharded stream is restarted
+// with TRIM_HORIZON. It goes on from its checkpoints: what was written before
+// it first started stays history.
+func TestLaterTrimHorizonLeavesHistoryAlone(t *testing.T) {
+	t.Parallel()
+	forEach(t, all, func(t *testing.T, s setup) {
+		e := newEnv(t, s, 1)
+		open := makeGenerations(e)
+		e.sent = nil // history, not to be delivered
+		first := e.startWorker(workerOptions{id: "first", position: config.LATEST})
+		e.awaitEvent(initialized, open)
+		e.awaitDelivery("first", e.put(2))
+		e.awaitCheckpoint()
+		first.shutdown()
+
+		e.startWorker(workerOptions{id: "second", position: config.TRIM_HORIZON})
+		e.awaitDelivery("second", e.put(2))
+		e.checkDelivery()
+		e.checkNoRedelivery()
+	})
+}

@@ -164,3 +164,72 @@ func TestFanOutSubscriptionEnds(t *testing.T) {
 		e.checkShutdownReasons("worker", kcl.REQUESTED)
 	})
 }
+
+// Every worker was down for longer than a claim lasts, so the workers that
+// start together find only leases that expired long ago. They must not take
+// shards from each other that one of them has just leased.
+func TestStartTogetherAfterALongDowntime(t *testing.T) {
+	t.Parallel()
+	forEach(t, polling, func(t *testing.T, s setup) {
+		const claimTimeout = 100 * time.Millisecond
+		stealing := func(cfg *config.KinesisClientLibConfiguration) {
+			cfg.WithLeaseStealing(true)
+			cfg.LeaseStealingClaimTimeoutMillis = int(claimTimeout.Milliseconds())
+		}
+		e := newEnv(t, s, 16)
+		before := e.startWorker(workerOptions{id: "before", config: func(cfg *config.KinesisClientLibConfiguration) {
+			stealing(cfg)
+			cfg.WithFailoverTimeMillis(1000).WithLeaseRefreshPeriodMillis(500).WithLeaseRefreshWaitTime(300)
+		}})
+		e.awaitEvent(initialized, e.openShards())
+		before.wire.cutOff() // its leases stay, and expire
+		before.shutdown()
+		time.Sleep(time.Second + 2*claimTimeout)
+
+		// Let them go for the leases at the same moment.
+		var workers []*kclWorker
+		for _, id := range []string{"a", "b", "c"} {
+			w := e.newWorker(workerOptions{id: id, config: stealing})
+			w.wire.hold("ListShards")
+			if err := w.Start(); err != nil {
+				t.Fatalf("start worker %s: %v", id, err)
+			}
+			workers = append(workers, w)
+		}
+		for _, w := range workers {
+			e.await("worker "+w.id+" to list the shards", func() bool { return w.wire.waiting("ListShards") > 0 })
+		}
+		for _, w := range workers {
+			w.wire.release("ListShards")
+		}
+		started := time.Now()
+		e.await("the shards to be leased", func() bool {
+			for _, owner := range e.leaseOwners() {
+				if owner == "" || owner == "before" {
+					return false
+				}
+			}
+			return true
+		})
+		time.Sleep(time.Until(started.Add(1500 * time.Millisecond)))
+
+		readers := map[string]map[string]bool{}
+		for _, ev := range e.rec.timeline() {
+			if ev.worker == "before" {
+				continue
+			}
+			if readers[ev.shard] == nil {
+				readers[ev.shard] = map[string]bool{}
+			}
+			switch ev.kind {
+			case initialized:
+				readers[ev.shard][ev.worker] = true
+			case shutDown:
+				delete(readers[ev.shard], ev.worker)
+			}
+			if len(readers[ev.shard]) > 1 {
+				t.Errorf("%s is read by %d workers at once", ev.shard, len(readers[ev.shard]))
+			}
+		}
+	})
+}

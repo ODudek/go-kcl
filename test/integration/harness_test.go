@@ -201,6 +201,16 @@ func (e *env) checkpointer(cfg *config.KinesisClientLibConfiguration, w *wire) c
 // startWorker starts a worker the way an application does. It is shut down
 // when the test ends, if the test does not do that itself.
 func (e *env) startWorker(o workerOptions) *kclWorker {
+	e.t.Helper()
+	w := e.newWorker(o)
+	if err := w.Start(); err != nil {
+		e.t.Fatalf("start worker %s: %v", o.id, err)
+	}
+	return w
+}
+
+// newWorker is startWorker without the start.
+func (e *env) newWorker(o workerOptions) *kclWorker {
 	t := e.t
 	t.Helper()
 	logs := &logBuffer{}
@@ -226,9 +236,6 @@ func (e *env) startWorker(o workerOptions) *kclWorker {
 		&processorFactory{worker: o.id, rec: e.rec, opts: o.processor}, cfg).
 		WithKinesis(client).
 		WithCheckpointer(e.checkpointer(cfg, w)),
-	}
-	if err := kw.Start(); err != nil {
-		t.Fatalf("start worker %s: %v", o.id, err)
 	}
 	t.Cleanup(func() {
 		w.releaseAll()

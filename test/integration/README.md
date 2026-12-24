@@ -27,8 +27,10 @@ Most tests run on DynamoDB and Redis, each with polling and with enhanced fan-ou
 | `TestChildWaitsForParentWithoutCheckpoint` | a child waits for a parent that has not checkpointed yet |
 | `TestTrimHorizonOnReshardedStream` | all generations of shards are read in order, also by a worker limited to one lease |
 | `TestLatestOnReshardedStream` | a new `LATEST` application gets new records only |
+| `TestLaterTrimHorizonLeavesHistoryAlone` | changing `LATEST` to `TRIM_HORIZON` later does not replay what was written before |
 | `TestFailover` | another worker takes over from one that is cut off from AWS and Redis |
 | `TestLeaseStealing` | a worker that joins takes half of the shards |
+| `TestStartTogetherAfterALongDowntime` | workers that start together after a long downtime do not take fresh leases from each other |
 | `TestSlowProcessorKeepsItsShard` | a `ProcessRecords` longer than the lease does not lose the shard |
 | `TestFanOutSubscriptionEnds` | the worker subscribes again when Kinesis ends a subscription |
 
