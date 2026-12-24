@@ -70,7 +70,6 @@ type FanOutShardConsumer struct {
 	commonShardConsumer
 	consumerARN string
 	consumerID  string
-	stop        *chan struct{}
 
 	// Shortened by tests; zero means defaultSubscribeInterval and
 	// defaultSubscribeBackoff.
@@ -83,44 +82,48 @@ type FanOutShardConsumer struct {
 //
 // The lease is renewed in a separate goroutine, so a slow ProcessRecords
 // doesn't lose the shard. The record processor is only called from this one.
-func (sc *FanOutShardConsumer) getRecords() error {
-	ctx, cancel := context.WithCancel(context.Background())
+func (sc *FanOutShardConsumer) getRecords(ctx, stopping context.Context) error {
+	renewing, stopRenewing := context.WithCancel(ctx)
 	var renewal sync.WaitGroup
 	defer func() {
 		// Wait for a renewal in progress: finishing after the release, it
 		// would lease the shard again with nobody consuming it.
-		cancel()
+		stopRenewing()
 		renewal.Wait()
-		sc.releaseLease(sc.shard.ID)
+		sc.releaseLease(ctx)
 	}()
 
 	log := sc.kclConfig.Logger
-
-	startPosition, err := sc.getStartingPosition()
-	if err != nil {
-		log.Errorf("Unable to get the starting position for shard %s: %v", sc.shard.ID, err)
-		return err
-	}
 
 	// reads is cancelled on a shutdown or when the lease renewal ends (e.g.
 	// another worker claimed the shard). It ends a SubscribeToShard call, a
 	// backoff and the event stream, so none of them holds up a shutdown or a
 	// handover; the check at the top of the loop then handles it.
-	reads, stopReads := context.WithCancel(ctx)
+	reads, stopReads := context.WithCancel(stopping)
 	defer stopReads()
-	go func() {
-		select {
-		case <-*sc.stop:
-			stopReads()
-		case <-reads.Done():
+	// processing is what the record processor gets. A shutdown or a claim leaves
+	// it alone, so the batch in progress can be finished.
+	processing, stopProcessing := context.WithCancel(ctx)
+	defer stopProcessing()
+
+	startPosition, err := sc.getStartingPosition(reads)
+	if err != nil {
+		if reads.Err() != nil {
+			return nil
 		}
-	}()
+		log.Errorf("Unable to get the starting position for shard %s: %v", sc.shard.ID, err)
+		return err
+	}
 
 	// The renewal starts before the first subscription, whose retries can take
 	// longer than the lease. leaseEnded is filled before reads is cancelled.
 	leaseEnded := make(chan error, 1)
 	renewal.Go(func() {
-		leaseEnded <- sc.renewLease(ctx)
+		err := sc.renewLease(ctx, renewing)
+		leaseEnded <- err
+		if leaseLost(err) {
+			stopProcessing()
+		}
 		stopReads()
 	})
 
@@ -141,26 +144,30 @@ func (sc *FanOutShardConsumer) getRecords() error {
 	}
 
 	input := &kcl.InitializationInput{
+		Context:                processing,
 		ShardId:                sc.shard.ID,
 		ExtendedSequenceNumber: &kcl.ExtendedSequenceNumber{SequenceNumber: aws.String(sc.shard.GetCheckpoint())},
 	}
 	sc.recordProcessor.Initialize(input)
-	recordCheckpointer := NewRecordProcessorCheckpoint(sc.shard, sc.checkpointer)
+	recordCheckpointer := NewRecordProcessorCheckpoint(ctx, sc.shard, sc.checkpointer)
 
 	for {
 		// Checked before every event and every subscription, so a shutdown or a
 		// handover takes precedence over the events that are already waiting.
 		select {
-		case <-*sc.stop:
-			shutdownInput := &kcl.ShutdownInput{ShutdownReason: kcl.REQUESTED, Checkpointer: recordCheckpointer}
-			sc.recordProcessor.Shutdown(shutdownInput)
-			return nil
 		case err := <-leaseEnded:
 			if isShardClaimed(err) {
-				sc.handOverClaimedShard(recordCheckpointer)
+				sc.handOverClaimedShard(ctx, recordCheckpointer)
 			}
-			return leaseEndError(err)
+			if err != nil {
+				return leaseEndError(err)
+			}
+			// The renewal was cancelled with ctx, and so was stopping.
 		default:
+		}
+		if stopping.Err() != nil {
+			sc.shutdownProcessor(ctx, kcl.REQUESTED, recordCheckpointer)
+			return nil
 		}
 
 		if sub.stream == nil {
@@ -194,7 +201,16 @@ func (sc *FanOutShardConsumer) getRecords() error {
 			log.Errorf("Received unexpected event type: %T", event)
 			continue
 		}
-		if err := sc.processRecords(getRecordsStartTime, subEvent.Value.Records, subEvent.Value.MillisBehindLatest, recordCheckpointer); err != nil {
+		err := sc.processRecords(processing, getRecordsStartTime, subEvent.Value.Records, subEvent.Value.MillisBehindLatest, recordCheckpointer)
+		if processing.Err() != nil {
+			// The lease is lost or the shutdown has run out of time. The record
+			// processor may have given up on the batch, even if it returned no
+			// error, so this must not be taken for the end of the shard. The check
+			// at the top of the loop ends the consumer.
+			log.Infof("Processing records from shard %s was interrupted. Error: %+v", sc.shard.ID, err)
+			continue
+		}
+		if err != nil {
 			log.Errorf("Error processing records from shard %s: %+v", sc.shard.ID, err)
 			return err
 		}
@@ -202,8 +218,7 @@ func (sc *FanOutShardConsumer) getRecords() error {
 		// The shard has been closed, so no new records can be read from it
 		if subEvent.Value.ContinuationSequenceNumber == nil {
 			log.Infof("Shard %s closed", sc.shard.ID)
-			shutdownInput := &kcl.ShutdownInput{ShutdownReason: kcl.TERMINATE, Checkpointer: recordCheckpointer}
-			sc.recordProcessor.Shutdown(shutdownInput)
+			sc.shutdownProcessor(ctx, kcl.TERMINATE, recordCheckpointer)
 			return nil
 		}
 		sub.advance(&subEvent.Value)
@@ -222,17 +237,19 @@ func (sc *FanOutShardConsumer) nextLeaseRefresh() time.Duration {
 	return wait
 }
 
-// renewLease renews the lease on nextLeaseRefresh's schedule until ctx is
+// renewLease renews the lease on nextLeaseRefresh's schedule until renewing is
 // cancelled (it then returns nil), or until the lease can't be renewed any
-// more, and returns why.
-func (sc *FanOutShardConsumer) renewLease(ctx context.Context) error {
+// more, and returns why. A renewal in progress is only cut off when ctx is
+// cancelled: one that was cut off may still be applied, after the lease has been
+// released.
+func (sc *FanOutShardConsumer) renewLease(ctx, renewing context.Context) error {
 	next := sc.nextLeaseRefresh()
 	for {
-		if !sleep(ctx, next) {
+		if !sleep(renewing, next) {
 			return nil
 		}
 		var err error
-		if next, err = sc.refreshLease(); err != nil {
+		if next, err = sc.refreshLease(ctx); err != nil {
 			return err
 		}
 	}
@@ -241,10 +258,10 @@ func (sc *FanOutShardConsumer) renewLease(ctx context.Context) error {
 // refreshLease renews the lease once. It returns how long to wait before the
 // next renewal, or an error when the consumer must stop. A failure that can be
 // retried while the lease is still held is not returned.
-func (sc *FanOutShardConsumer) refreshLease() (next time.Duration, err error) {
+func (sc *FanOutShardConsumer) refreshLease(ctx context.Context) (next time.Duration, err error) {
 	log := sc.kclConfig.Logger
 	log.Debugf("Refreshing lease on shard: %s for worker: %s", sc.shard.ID, sc.consumerID)
-	err = sc.checkpointer.GetLease(sc.shard, sc.consumerID)
+	err = sc.checkpointer.GetLease(ctx, sc.shard, sc.consumerID)
 	if err == nil {
 		// log metric for renewed lease for worker
 		sc.mService.LeaseRenewed(sc.shard.ID)
@@ -375,7 +392,7 @@ func (s *shardSubscription) failed(ctx context.Context, err error) error {
 		return ctx.Err()
 	}
 	log, shardID := s.sc.kclConfig.Logger, s.sc.shard.ID
-	if !isRetryableSubscriptionError(err) {
+	if !isRetryableKinesisError(err) {
 		log.Errorf("Subscription to shard %s failed and cannot be retried: %+v", shardID, err)
 		return err
 	}
@@ -455,10 +472,11 @@ func (s *shardSubscription) pinLatest(out *kinesis.SubscribeToShardOutput) {
 	}
 }
 
-// retryableSubscriptionErrorCodes are the errors of SubscribeToShard, or of its
-// event stream, that pass with time, besides those the SDK knows to (throttling
-// and HTTP 5xx). An error in the stream has no HTTP status to go by.
-var retryableSubscriptionErrorCodes = map[string]bool{
+// retryableKinesisErrorCodes are the errors of SubscribeToShard, of its event
+// stream, or of the calls that look the consumer up, that pass with time, besides
+// those the SDK knows to (throttling and HTTP 5xx). An error in the stream has no
+// HTTP status to go by.
+var retryableKinesisErrorCodes = map[string]bool{
 	// The last subscription is less than 5 seconds old, or another consumer
 	// took the subscription over.
 	"ResourceInUseException":   true,
@@ -471,13 +489,13 @@ var retryableSubscriptionErrorCodes = map[string]bool{
 	"ServiceUnavailable":       true,
 }
 
-// isRetryableSubscriptionError reports whether to subscribe again after err. An
-// error that isn't an answer from Kinesis (a lost connection, a truncated
-// response, credentials that couldn't be fetched) is taken to be transient;
-// MaxRetryCount bounds the retries if it isn't.
-func isRetryableSubscriptionError(err error) bool {
+// isRetryableKinesisError reports whether to try again after err. An error that
+// isn't an answer from Kinesis (a lost connection, a truncated response,
+// credentials that couldn't be fetched) is taken to be transient; the callers
+// bound the retries in case it isn't.
+func isRetryableKinesisError(err error) bool {
 	var apiErr interface{ ErrorCode() string }
-	if !errors.As(err, &apiErr) || retryableSubscriptionErrorCodes[apiErr.ErrorCode()] {
+	if !errors.As(err, &apiErr) || retryableKinesisErrorCodes[apiErr.ErrorCode()] {
 		return true
 	}
 	return retry.IsErrorRetryables(retry.DefaultRetryables).IsErrorRetryable(err).Bool()

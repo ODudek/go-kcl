@@ -1,9 +1,12 @@
 package integration
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/kinesis"
 	"github.com/aws/aws-sdk-go-v2/service/kinesis/types"
 
 	"github.com/ODudek/go-kcl/clientlibrary/config"
@@ -47,6 +50,78 @@ func TestResumeFromCheckpoint(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The context of Run is cancelled in the middle of a batch. The batch is
+// finished and checkpointed, Run returns, and the lease is free: another
+// worker goes on at once, well before it would have expired.
+func TestRunUntilCancelled(t *testing.T) {
+	t.Parallel()
+	forEach(t, all, func(t *testing.T, s setup) {
+		e := newEnv(t, s, 1)
+		shard := e.openShards()
+		g := newGates()
+		first := e.newWorker(workerOptions{id: "first", processor: processorOptions{onRecords: g.wait}})
+		t.Cleanup(func() { g.open(shard...) })
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- first.Run(ctx) }()
+		e.awaitDelivery("first", e.put(1))
+		e.awaitCheckpoint()
+
+		g.close(shard...)
+		e.put(1)
+		e.await("the processor to be busy", func() bool { return g.allBlocked(shard) })
+		cancel()
+		select {
+		case err := <-done:
+			t.Fatalf("Run returned in the middle of a batch: %v", err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		g.open(shard...)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+		case <-time.After(patience):
+			t.Fatal("Run did not return after its context was cancelled")
+		}
+		e.checkShutdownReasons("first", kcl.REQUESTED)
+		if owner := e.leaseOwners()[shard[0]]; owner != "" {
+			t.Errorf("the lease still belongs to %q after Run returned", owner)
+		}
+
+		e.startWorker(workerOptions{id: "second"})
+		e.awaitDelivery("second", e.put(1))
+		e.checkDelivery()
+		e.checkNoRedelivery()
+	})
+}
+
+// The stream is identified by its ARN instead of its name, also when the
+// worker registers its fan-out consumer.
+func TestStreamARN(t *testing.T) {
+	t.Parallel()
+	forEach(t, []setup{dynamoPolling, dynamoFanOut}, func(t *testing.T, s setup) {
+		e := newEnv(t, s, 2)
+		stream, err := e.kc.DescribeStreamSummary(t.Context(), &kinesis.DescribeStreamSummaryInput{StreamName: aws.String(streamName)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := e.startWorker(workerOptions{id: "worker", config: func(cfg *config.KinesisClientLibConfiguration) {
+			cfg.WithStreamARN(*stream.StreamDescriptionSummary.StreamARN)
+		}})
+		e.awaitDelivery("", e.put(3))
+		w.shutdown()
+
+		e.checkDelivery()
+		e.checkNoRedelivery()
+		if n := w.wire.count("DescribeStream"); n != 0 {
+			t.Errorf("the worker looked the stream up by its name %d times", n)
+		}
+	})
 }
 
 // Records aggregated by the Kinesis Producer Library reach the processor as

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -25,7 +26,7 @@ type storeCheckpointer struct {
 	written []string
 }
 
-func (c *storeCheckpointer) CheckpointSequence(s *par.ShardStatus) error {
+func (c *storeCheckpointer) CheckpointSequence(ctx context.Context, s *par.ShardStatus) error {
 	checkpoint := s.GetCheckpoint()
 	if c.onWrite != nil {
 		c.onWrite(s)
@@ -43,7 +44,7 @@ func checkpointedShard(checkpoint string) *par.ShardStatus {
 
 func TestPrepareCheckpoint_CommitsThePreparedSequenceNumber(t *testing.T) {
 	cp, shard := &storeCheckpointer{}, checkpointedShard("c1")
-	rc := NewRecordProcessorCheckpoint(shard, cp)
+	rc := NewRecordProcessorCheckpoint(t.Context(), shard, cp)
 
 	seq := "c2"
 	prepared, err := rc.PrepareCheckpoint(&seq)
@@ -63,7 +64,7 @@ func TestPrepareCheckpoint_CommitsThePreparedSequenceNumber(t *testing.T) {
 func TestPrepareCheckpoint_NilIsShardEnd(t *testing.T) {
 	cp, shard := &storeCheckpointer{}, checkpointedShard("c1")
 
-	prepared, err := NewRecordProcessorCheckpoint(shard, cp).PrepareCheckpoint(nil)
+	prepared, err := NewRecordProcessorCheckpoint(t.Context(), shard, cp).PrepareCheckpoint(nil)
 	require.NoError(t, err)
 	require.NotNil(t, prepared.GetPendingCheckpoint())
 	assert.Equal(t, chk.ShardEnd, aws.ToString(prepared.GetPendingCheckpoint().SequenceNumber))
@@ -75,7 +76,7 @@ func TestPrepareCheckpoint_NilIsShardEnd(t *testing.T) {
 
 func TestPrepareCheckpoint_CanBeRetriedAfterAFailedCommit(t *testing.T) {
 	cp, shard := &storeCheckpointer{err: errStoreUnavailable}, checkpointedShard("c1")
-	prepared, err := NewRecordProcessorCheckpoint(shard, cp).PrepareCheckpoint(aws.String("c2"))
+	prepared, err := NewRecordProcessorCheckpoint(t.Context(), shard, cp).PrepareCheckpoint(aws.String("c2"))
 	require.NoError(t, err)
 
 	require.ErrorIs(t, prepared.Checkpoint(), errStoreUnavailable)
@@ -106,7 +107,7 @@ func TestCheckpoint_FailedWriteRestoresThePreviousCheckpoint(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cp, shard := &storeCheckpointer{err: errStoreUnavailable}, checkpointedShard(tc.previous)
 
-			err := NewRecordProcessorCheckpoint(shard, cp).Checkpoint(tc.sequence)
+			err := NewRecordProcessorCheckpoint(t.Context(), shard, cp).Checkpoint(tc.sequence)
 			require.ErrorIs(t, err, errStoreUnavailable)
 			assert.Equal(t, tc.previous, shard.GetCheckpoint())
 		})
@@ -119,14 +120,14 @@ func TestCheckpoint_FailedWriteKeepsARefreshedCheckpoint(t *testing.T) {
 	cp, shard := &storeCheckpointer{err: errStoreUnavailable}, checkpointedShard("c1")
 	cp.onWrite = func(s *par.ShardStatus) { s.SetCheckpoint("c5") }
 
-	require.Error(t, NewRecordProcessorCheckpoint(shard, cp).Checkpoint(nil))
+	require.Error(t, NewRecordProcessorCheckpoint(t.Context(), shard, cp).Checkpoint(nil))
 	assert.Equal(t, "c5", shard.GetCheckpoint())
 }
 
 // Overlapping failed calls must not restore each other's unstored value.
 func TestCheckpoint_ConcurrentFailedWritesRestoreTheStoredCheckpoint(t *testing.T) {
 	cp, shard := &storeCheckpointer{err: errStoreUnavailable}, checkpointedShard("c1")
-	rc := NewRecordProcessorCheckpoint(shard, cp)
+	rc := NewRecordProcessorCheckpoint(t.Context(), shard, cp)
 
 	// Without serialization the second call would replace the first one's
 	// SHARD_END during its write, and restore it after the first has returned.

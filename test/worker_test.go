@@ -19,6 +19,7 @@
 package test
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"os"
@@ -205,7 +206,7 @@ func runTest(kclConfig *cfg.KinesisClientLibConfiguration, triggersig bool, t *t
 	defer stop()
 
 	worker := newTestWorker(t, recordProcessorFactory(t), kclConfig)
-	err := worker.Start()
+	err := worker.Start(context.Background())
 	assert.Nil(t, err)
 
 	sigs := make(chan os.Signal, 1)
@@ -215,7 +216,7 @@ func runTest(kclConfig *cfg.KinesisClientLibConfiguration, triggersig bool, t *t
 	go func() {
 		sig := <-sigs
 		t.Logf("Received signal %s. Exiting", sig)
-		worker.Shutdown()
+		assert.NoError(t, worker.Shutdown(context.Background()))
 		// some other processing before exit.
 		//os.Exit(0)
 	}()
@@ -247,7 +248,7 @@ func runTest(kclConfig *cfg.KinesisClientLibConfiguration, triggersig bool, t *t
 	}
 
 	t.Log("Calling normal shutdown at the end of application.")
-	worker.Shutdown()
+	assert.NoError(t, worker.Shutdown(context.Background()))
 }
 
 // configure different metrics system

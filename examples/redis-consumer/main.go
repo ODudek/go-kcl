@@ -20,6 +20,10 @@ import (
 func main() {
 	log := logger.GetDefaultLogger()
 
+	// Cancelled by SIGINT and SIGTERM, which stops the worker gracefully
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	// 1. Configure KCL
 	kclConfig := cfg.NewKinesisClientLibConfig(
 		"my-app",    // applicationName (also used as Redis key namespace)
@@ -41,7 +45,7 @@ func main() {
 
 	// 3. Build the Kinesis client from the SDK's default credential chain.
 	// A *kinesis.Client you build yourself works as well.
-	kinesisClient, err := awsclients.NewKinesisClient(context.Background(), kclConfig)
+	kinesisClient, err := awsclients.NewKinesisClient(ctx, kclConfig)
 	if err != nil {
 		log.Fatalf("Failed to create Kinesis client: %v", err)
 	}
@@ -51,17 +55,12 @@ func main() {
 		WithKinesis(kinesisClient).
 		WithCheckpointer(checkpointer)
 
-	// 5. Start consuming
-	if err := worker.Start(); err != nil {
-		log.Fatalf("Failed to start worker: %v", err)
+	// 5. Consume until ctx is cancelled. The shutdown then waits for the batches in
+	// progress for up to ShutdownGraceMillis (20 s by default).
+	if err := worker.Run(ctx); err != nil {
+		log.Fatalf("Worker failed: %v", err)
 	}
-
-	// 6. Graceful shutdown on SIGINT/SIGTERM
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-sigs
-	log.Infof("Received %s, shutting down...", sig)
-	worker.Shutdown()
+	log.Infof("Worker stopped")
 }
 
 func envOrDefault(key, fallback string) string {

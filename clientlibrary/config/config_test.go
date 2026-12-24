@@ -158,3 +158,11 @@ func TestWithStreamARN_Rejected(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigShutdownGrace(t *testing.T) {
+	kclConfig := NewKinesisClientLibConfig("appName", "StreamName", "us-west-2", "workerId")
+	assert.Equal(t, 20000, kclConfig.ShutdownGraceMillis)
+	assert.Equal(t, 1500, kclConfig.WithShutdownGraceMillis(1500).ShutdownGraceMillis)
+	assert.Zero(t, kclConfig.WithShutdownGraceMillis(0).ShutdownGraceMillis, "no limit")
+	assert.Panics(t, func() { kclConfig.WithShutdownGraceMillis(-1) })
+}

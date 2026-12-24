@@ -195,6 +195,15 @@ func (c *KinesisClientLibConfiguration) WithMaxRecords(maxRecords int) *KinesisC
 	return c
 }
 
+// WithShutdownGraceMillis sets how long Worker.Run waits in milliseconds, once its context is cancelled, for the
+// record processors to finish their batch, checkpoint and shut down. 0 means no limit; a negative value is rejected.
+// Default: 20000.
+func (c *KinesisClientLibConfiguration) WithShutdownGraceMillis(shutdownGraceMillis int) *KinesisClientLibConfiguration {
+	checkIsValueNotNegative("ShutdownGraceMillis", shutdownGraceMillis)
+	c.ShutdownGraceMillis = shutdownGraceMillis
+	return c
+}
+
 // WithMaxLeasesForWorker configures maximum lease this worker can handles. It determines how maximun number of shards
 // this worker can handle.
 func (c *KinesisClientLibConfiguration) WithMaxLeasesForWorker(n int) *KinesisClientLibConfiguration {

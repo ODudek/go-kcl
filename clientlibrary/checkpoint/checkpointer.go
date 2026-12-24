@@ -29,6 +29,7 @@
 package checkpoint
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -79,35 +80,41 @@ func (e ErrLeaseNotAcquired) Error() string {
 // Checkpointer manages shard lease acquisition, renewal, checkpointing, and lease stealing.
 // Implementations must provide atomic conditional updates to ensure consistency
 // across multiple concurrent workers.
+//
+// Every method takes the context of its store calls, and should return promptly
+// once it is cancelled. While a worker shuts down gracefully, the contexts of
+// GetLease, CheckpointSequence and RemoveLeaseOwner stay valid, since those calls
+// decide what the next owner of a shard reads; the others are cancelled at once.
 type Checkpointer interface {
 	// Init establishes a connection to the backend store and creates the lease table if needed.
-	Init() error
+	// ctx only bounds the call: it may be cancelled once Init has returned.
+	Init(ctx context.Context) error
 
 	// GetLease attempts to acquire or renew a lease on the given shard for the specified worker.
 	// When another worker has a live claim on the shard (lease stealing), it returns
 	// ErrClaimedByAnotherWorker (possibly wrapped), so the owner hands the shard over.
-	GetLease(*par.ShardStatus, string) error
+	GetLease(ctx context.Context, shard *par.ShardStatus, workerID string) error
 
 	// CheckpointSequence persists the current checkpoint sequence number for the shard.
-	CheckpointSequence(*par.ShardStatus) error
+	CheckpointSequence(ctx context.Context, shard *par.ShardStatus) error
 
 	// FetchCheckpoint retrieves the stored checkpoint, lease owner, and lease timeout for the shard.
-	FetchCheckpoint(*par.ShardStatus) error
+	FetchCheckpoint(ctx context.Context, shard *par.ShardStatus) error
 
 	// RemoveLeaseInfo removes all lease data for a shard that no longer exists in Kinesis.
-	RemoveLeaseInfo(string) error
+	RemoveLeaseInfo(ctx context.Context, shardID string) error
 
 	// RemoveLeaseOwner clears the lease owner for a shard, making it available for reassignment.
-	RemoveLeaseOwner(string) error
+	RemoveLeaseOwner(ctx context.Context, shardID string) error
 
 	// GetLeaseOwner returns the current lease owner for the specified shard.
-	GetLeaseOwner(string) (string, error)
+	GetLeaseOwner(ctx context.Context, shardID string) (string, error)
 
 	// ListActiveWorkers returns a map of worker IDs to their assigned shards (used for rebalancing).
-	ListActiveWorkers(map[string]*par.ShardStatus) (map[string][]*par.ShardStatus, error)
+	ListActiveWorkers(ctx context.Context, shardStatus map[string]*par.ShardStatus) (map[string][]*par.ShardStatus, error)
 
 	// ClaimShard places a claim request on a shard to signal a steal attempt.
-	ClaimShard(*par.ShardStatus, string) error
+	ClaimShard(ctx context.Context, shard *par.ShardStatus, workerID string) error
 }
 
 // ErrSequenceIDNotFound is returned by FetchCheckpoint when no SequenceID is found

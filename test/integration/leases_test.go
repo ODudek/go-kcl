@@ -191,7 +191,7 @@ func TestStartTogetherAfterALongDowntime(t *testing.T) {
 		for _, id := range []string{"a", "b", "c"} {
 			w := e.newWorker(workerOptions{id: id, config: stealing})
 			w.wire.hold("ListShards")
-			if err := w.Start(); err != nil {
+			if err := w.Start(t.Context()); err != nil {
 				t.Fatalf("start worker %s: %v", id, err)
 			}
 			workers = append(workers, w)

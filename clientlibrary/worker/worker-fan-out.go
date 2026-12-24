@@ -35,12 +35,20 @@ import (
 // ACTIVE, as is expected just after this or another worker registered it.
 var errConsumerNotReady = errors.New("enhanced fan-out consumer is not ready yet")
 
-// fetchConsumerARNWithRetry tries to fetch consumer ARN. Retries 10 times with exponential backoff in case of an error
-func (w *Worker) fetchConsumerARNWithRetry() (string, error) {
+// fetchConsumerARNWithRetry tries to fetch consumer ARN. Retries 10 times with exponential backoff in case of an error.
+// An error that won't pass, such as missing permissions or a stream that doesn't exist, is returned at once, and so is
+// that of ctx once it is cancelled.
+func (w *Worker) fetchConsumerARNWithRetry(ctx context.Context) (string, error) {
 	for retry := 0; ; retry++ {
-		consumerARN, err := w.fetchConsumerARN()
+		consumerARN, err := w.fetchConsumerARN(ctx)
 		if err == nil {
 			return consumerARN, nil
+		}
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("%w, last error: %w", ctx.Err(), err)
+		}
+		if !errors.Is(err, errConsumerNotReady) && !isRetryableKinesisError(err) {
+			return "", err
 		}
 		if retry < 10 {
 			sleepDuration := time.Duration(math.Exp2(float64(retry))*100) * time.Millisecond
@@ -49,7 +57,9 @@ func (w *Worker) fetchConsumerARNWithRetry() (string, error) {
 			} else {
 				w.kclConfig.Logger.Errorf("Could not get consumer ARN: %v, retrying after: %s", err, sleepDuration)
 			}
-			time.Sleep(sleepDuration)
+			if !sleep(ctx, sleepDuration) {
+				return "", fmt.Errorf("%w, last error: %w", ctx.Err(), err)
+			}
 			continue
 		}
 		return consumerARN, err
@@ -58,7 +68,7 @@ func (w *Worker) fetchConsumerARNWithRetry() (string, error) {
 
 // fetchConsumerARN gets enhanced fan-out consumerARN.
 // Registers enhanced fan-out consumer if the consumer is not found
-func (w *Worker) fetchConsumerARN() (string, error) {
+func (w *Worker) fetchConsumerARN(ctx context.Context) (string, error) {
 	log := w.kclConfig.Logger
 	log.Debugf("Fetching stream consumer ARN")
 
@@ -66,7 +76,7 @@ func (w *Worker) fetchConsumerARN() (string, error) {
 	if streamARN == nil {
 		// DescribeStreamSummary would do, but it needs an IAM permission of its
 		// own, which the policies of existing applications may not grant.
-		streamDescription, err := w.kc.DescribeStream(context.TODO(), &kinesis.DescribeStreamInput{
+		streamDescription, err := w.kc.DescribeStream(ctx, &kinesis.DescribeStreamInput{
 			StreamName: streamName,
 		})
 		if err != nil {
@@ -76,7 +86,7 @@ func (w *Worker) fetchConsumerARN() (string, error) {
 		streamARN = streamDescription.StreamDescription.StreamARN
 	}
 
-	streamConsumerDescription, err := w.kc.DescribeStreamConsumer(context.TODO(), &kinesis.DescribeStreamConsumerInput{
+	streamConsumerDescription, err := w.kc.DescribeStreamConsumer(ctx, &kinesis.DescribeStreamConsumerInput{
 		ConsumerName: &w.kclConfig.EnhancedFanOutConsumerName,
 		StreamARN:    streamARN,
 	})
@@ -93,7 +103,7 @@ func (w *Worker) fetchConsumerARN() (string, error) {
 	var notFoundErr *types.ResourceNotFoundException
 	if errors.As(err, &notFoundErr) {
 		log.Infof("Enhanced fan-out consumer not found, registering new consumer with name: %s", w.kclConfig.EnhancedFanOutConsumerName)
-		out, err := w.kc.RegisterStreamConsumer(context.TODO(), &kinesis.RegisterStreamConsumerInput{
+		out, err := w.kc.RegisterStreamConsumer(ctx, &kinesis.RegisterStreamConsumerInput{
 			ConsumerName: &w.kclConfig.EnhancedFanOutConsumerName,
 			StreamARN:    streamARN,
 		})

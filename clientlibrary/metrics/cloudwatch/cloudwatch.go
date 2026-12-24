@@ -44,6 +44,12 @@ import (
 // DefaultCloudwatchMetricsBufferDuration Buffer metrics for at most this long before publishing to CloudWatch.
 const DefaultCloudwatchMetricsBufferDuration = 10 * time.Second
 
+// putMetricDataTimeout bounds a PutMetricData call, with the SDK's retries. The
+// metrics of a shard are locked meanwhile, so a call that hangs would block its
+// consumer, and the worker's shutdown. Metrics that couldn't be sent are kept for
+// the next flush.
+const putMetricDataTimeout = 5 * time.Second
+
 type MonitoringService struct {
 	appName     string
 	streamName  string
@@ -246,7 +252,9 @@ func (cw *MonitoringService) flushShard(shard string, metric *cloudWatchMetrics)
 	}
 
 	// Publish metrics data to cloud watch
-	_, err := cw.svc.PutMetricData(context.TODO(), &cwatch.PutMetricDataInput{
+	ctx, cancel := context.WithTimeout(context.Background(), putMetricDataTimeout)
+	defer cancel()
+	_, err := cw.svc.PutMetricData(ctx, &cwatch.PutMetricDataInput{
 		Namespace:  aws.String(cw.appName),
 		MetricData: data,
 	})

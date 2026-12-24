@@ -97,12 +97,14 @@ var ErrNoDynamoDBClient = errors.New("no DynamoDB client: set one with WithDynam
 //     it is ACTIVE (at most tableActiveTimeout), so the first lease reads and
 //     writes do not race its creation. A table in any other state (ACTIVE, or
 //     UPDATING, which still serves reads and writes) is used as is.
-func (checkpointer *DynamoCheckpoint) Init() error {
+//
+// Cancelling ctx ends the calls and the wait.
+func (checkpointer *DynamoCheckpoint) Init(ctx context.Context) error {
 	if checkpointer.svc == nil {
 		return ErrNoDynamoDBClient
 	}
 
-	exists, usable, err := checkpointer.describeTable()
+	exists, usable, err := checkpointer.describeTable(ctx)
 	if err != nil {
 		return fmt.Errorf("describe lease table %s: %w", checkpointer.TableName, err)
 	}
@@ -111,7 +113,7 @@ func (checkpointer *DynamoCheckpoint) Init() error {
 	}
 
 	if !exists {
-		if err := checkpointer.createTable(); err != nil {
+		if err := checkpointer.createTable(ctx); err != nil {
 			var inUse *types.ResourceInUseException
 			if !errors.As(err, &inUse) {
 				return fmt.Errorf("create lease table %s: %w", checkpointer.TableName, err)
@@ -120,14 +122,14 @@ func (checkpointer *DynamoCheckpoint) Init() error {
 		}
 	}
 
-	return checkpointer.waitUntilTableActive()
+	return checkpointer.waitUntilTableActive(ctx)
 }
 
 // GetLease attempts to gain a lock on the given shard
-func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssignTo string) error {
+func (checkpointer *DynamoCheckpoint) GetLease(ctx context.Context, shard *par.ShardStatus, newAssignTo string) error {
 	newLeaseTimeout := time.Now().Add(time.Duration(checkpointer.LeaseDuration) * time.Millisecond).UTC()
 	newLeaseTimeoutString := newLeaseTimeout.Format(time.RFC3339Nano)
-	currentCheckpoint, err := checkpointer.getItem(shard.ID)
+	currentCheckpoint, err := checkpointer.getItem(ctx, shard.ID)
 	if err != nil {
 		return err
 	}
@@ -169,7 +171,7 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 		}
 
 		if renewing {
-			return checkpointer.renewLease(shard, newAssignTo, leaseTimeout, claimRequest, newLeaseTimeout)
+			return checkpointer.renewLease(ctx, shard, newAssignTo, leaseTimeout, claimRequest, newLeaseTimeout)
 		}
 
 		checkpointer.log.Debugf("Attempting to get a lock for shard: %s, leaseTimeout: %s, assignedTo: %s, newAssignedTo: %s", shard.ID, currentLeaseTimeout, assignedTo, newAssignTo)
@@ -236,7 +238,7 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 		}
 	}
 
-	err = checkpointer.conditionalUpdate(conditionalExpression, expressionAttributeValues, marshalledCheckpoint)
+	err = checkpointer.conditionalUpdate(ctx, conditionalExpression, expressionAttributeValues, marshalledCheckpoint)
 	if err != nil {
 		var conditionalCheckErr *types.ConditionalCheckFailedException
 		if errors.As(err, &conditionalCheckErr) {
@@ -267,7 +269,7 @@ func (checkpointer *DynamoCheckpoint) GetLease(shard *par.ShardStatus, newAssign
 // another worker places meanwhile is kept, so the next renewal sees it and the
 // shard is handed over. A claim read here is stale or this worker's own (a
 // live claim by another worker returned ErrClaimedByAnotherWorker), and is removed.
-func (checkpointer *DynamoCheckpoint) renewLease(shard *par.ShardStatus, owner, leaseTimeout, claimRequest string, newLeaseTimeout time.Time) error {
+func (checkpointer *DynamoCheckpoint) renewLease(ctx context.Context, shard *par.ShardStatus, owner, leaseTimeout, claimRequest string, newLeaseTimeout time.Time) error {
 	update := "SET " + chk.LeaseTimeoutKey + " = :new_lease_timeout"
 	if claimRequest != "" {
 		update += " REMOVE " + chk.ClaimRequestKey
@@ -285,7 +287,7 @@ func (checkpointer *DynamoCheckpoint) renewLease(shard *par.ShardStatus, owner, 
 			":new_lease_timeout": &types.AttributeValueMemberS{Value: newLeaseTimeout.Format(time.RFC3339Nano)},
 		},
 	}
-	if _, err := checkpointer.svc.UpdateItem(context.Background(), input); err != nil {
+	if _, err := checkpointer.svc.UpdateItem(ctx, input); err != nil {
 		var conditionalCheckErr *types.ConditionalCheckFailedException
 		if errors.As(err, &conditionalCheckErr) {
 			return chk.ErrLeaseNotAcquired{Cause: conditionalCheckErr.ErrorMessage()}
@@ -322,7 +324,7 @@ func checkpointIs(checkpoint string, values map[string]types.AttributeValue) str
 //   - The update is conditional on this worker still holding the lease, so a
 //     worker that has lost the shard can't write its checkpoint over the new
 //     owner's or put itself back as the owner; it gets ErrLeaseNotAcquired.
-func (checkpointer *DynamoCheckpoint) CheckpointSequence(shard *par.ShardStatus) error {
+func (checkpointer *DynamoCheckpoint) CheckpointSequence(ctx context.Context, shard *par.ShardStatus) error {
 	updateExpression := "SET " + chk.SequenceNumberKey + " = :checkpoint"
 	expressionAttributeValues := map[string]types.AttributeValue{
 		":checkpoint": &types.AttributeValueMemberS{
@@ -350,7 +352,7 @@ func (checkpointer *DynamoCheckpoint) CheckpointSequence(shard *par.ShardStatus)
 		ExpressionAttributeValues: expressionAttributeValues,
 	}
 
-	if _, err := checkpointer.svc.UpdateItem(context.Background(), input); err != nil {
+	if _, err := checkpointer.svc.UpdateItem(ctx, input); err != nil {
 		var conditionalCheckErr *types.ConditionalCheckFailedException
 		if errors.As(err, &conditionalCheckErr) {
 			return chk.ErrLeaseNotAcquired{Cause: fmt.Sprintf("checkpoint not written: shard %s is no longer leased to worker %s", shard.ID, checkpointer.kclConfig.WorkerID)}
@@ -362,8 +364,8 @@ func (checkpointer *DynamoCheckpoint) CheckpointSequence(shard *par.ShardStatus)
 }
 
 // FetchCheckpoint retrieves the checkpoint for the given shard
-func (checkpointer *DynamoCheckpoint) FetchCheckpoint(shard *par.ShardStatus) error {
-	checkpoint, err := checkpointer.getItem(shard.ID)
+func (checkpointer *DynamoCheckpoint) FetchCheckpoint(ctx context.Context, shard *par.ShardStatus) error {
+	checkpoint, err := checkpointer.getItem(ctx, shard.ID)
 	if err != nil {
 		return err
 	}
@@ -403,8 +405,8 @@ func (checkpointer *DynamoCheckpoint) FetchCheckpoint(shard *par.ShardStatus) er
 }
 
 // RemoveLeaseInfo to remove lease info for shard entry in dynamoDB because the shard no longer exists in Kinesis
-func (checkpointer *DynamoCheckpoint) RemoveLeaseInfo(shardID string) error {
-	err := checkpointer.removeItem(shardID)
+func (checkpointer *DynamoCheckpoint) RemoveLeaseInfo(ctx context.Context, shardID string) error {
+	err := checkpointer.removeItem(ctx, shardID)
 
 	if err != nil {
 		checkpointer.log.Errorf("Error in removing lease info for shard: %s, Error: %+v", shardID, err)
@@ -426,7 +428,7 @@ func (checkpointer *DynamoCheckpoint) RemoveLeaseInfo(shardID string) error {
 // that released its shards on shutdown kept counting as active until the
 // timeout passed (up to FailoverTimeMillis), and the remaining workers left the
 // released shards unread for that long.
-func (checkpointer *DynamoCheckpoint) RemoveLeaseOwner(shardID string) error {
+func (checkpointer *DynamoCheckpoint) RemoveLeaseOwner(ctx context.Context, shardID string) error {
 	input := &dynamodb.UpdateItemInput{
 		TableName: aws.String(checkpointer.TableName),
 		Key: map[string]types.AttributeValue{
@@ -447,14 +449,14 @@ func (checkpointer *DynamoCheckpoint) RemoveLeaseOwner(shardID string) error {
 		ConditionExpression: aws.String("AssignedTo = :assigned_to"),
 	}
 
-	_, err := checkpointer.svc.UpdateItem(context.TODO(), input)
+	_, err := checkpointer.svc.UpdateItem(ctx, input)
 
 	return err
 }
 
 // GetLeaseOwner returns current lease owner of given shard in checkpoints table
-func (checkpointer *DynamoCheckpoint) GetLeaseOwner(shardID string) (string, error) {
-	currentCheckpoint, err := checkpointer.getItem(shardID)
+func (checkpointer *DynamoCheckpoint) GetLeaseOwner(ctx context.Context, shardID string) (string, error) {
+	currentCheckpoint, err := checkpointer.getItem(ctx, shardID)
 	if err != nil {
 		return "", err
 	}
@@ -470,8 +472,8 @@ func (checkpointer *DynamoCheckpoint) GetLeaseOwner(shardID string) (string, err
 }
 
 // ListActiveWorkers returns a map of workers and their shards
-func (checkpointer *DynamoCheckpoint) ListActiveWorkers(shardStatus map[string]*par.ShardStatus) (map[string][]*par.ShardStatus, error) {
-	err := checkpointer.syncLeases(shardStatus)
+func (checkpointer *DynamoCheckpoint) ListActiveWorkers(ctx context.Context, shardStatus map[string]*par.ShardStatus) (map[string][]*par.ShardStatus, error) {
+	err := checkpointer.syncLeases(ctx, shardStatus)
 	if err != nil {
 		return nil, err
 	}
@@ -499,8 +501,8 @@ func (checkpointer *DynamoCheckpoint) ListActiveWorkers(shardStatus map[string]*
 }
 
 // ClaimShard places a claim request on a shard to signal a steal attempt
-func (checkpointer *DynamoCheckpoint) ClaimShard(shard *par.ShardStatus, claimID string) error {
-	err := checkpointer.FetchCheckpoint(shard)
+func (checkpointer *DynamoCheckpoint) ClaimShard(ctx context.Context, shard *par.ShardStatus, claimID string) error {
+	err := checkpointer.FetchCheckpoint(ctx, shard)
 	if err != nil && err != chk.ErrSequenceIDNotFound {
 		return err
 	}
@@ -555,7 +557,7 @@ func (checkpointer *DynamoCheckpoint) ClaimShard(shard *par.ShardStatus, claimID
 		expressionAttributeValues[":parent_shard"] = &types.AttributeValueMemberS{Value: shard.ParentShardId}
 	}
 
-	if err := checkpointer.conditionalUpdate(conditionalExpression, expressionAttributeValues, marshalledCheckpoint); err != nil {
+	if err := checkpointer.conditionalUpdate(ctx, conditionalExpression, expressionAttributeValues, marshalledCheckpoint); err != nil {
 		// The lease changed since it was read (a checkpoint, a renewal or
 		// another claim): the same error the Redis checkpointer returns.
 		var conditionalCheckErr *types.ConditionalCheckFailedException
@@ -568,7 +570,7 @@ func (checkpointer *DynamoCheckpoint) ClaimShard(shard *par.ShardStatus, claimID
 	return nil
 }
 
-func (checkpointer *DynamoCheckpoint) syncLeases(shardStatus map[string]*par.ShardStatus) error {
+func (checkpointer *DynamoCheckpoint) syncLeases(ctx context.Context, shardStatus map[string]*par.ShardStatus) error {
 	log := checkpointer.kclConfig.Logger
 
 	if (checkpointer.lastLeaseSync.Add(time.Duration(checkpointer.kclConfig.LeaseSyncingTimeIntervalMillis) * time.Millisecond)).After(time.Now()) {
@@ -582,7 +584,7 @@ func (checkpointer *DynamoCheckpoint) syncLeases(shardStatus map[string]*par.Sha
 		TableName:            aws.String(checkpointer.kclConfig.TableName),
 	}
 
-	scanOutput, err := checkpointer.svc.Scan(context.TODO(), input)
+	scanOutput, err := checkpointer.svc.Scan(ctx, input)
 
 	if err != nil {
 		log.Debugf("Error performing DynamoDB Scan. Error: %+v ", err)
@@ -621,7 +623,7 @@ func (checkpointer *DynamoCheckpoint) syncLeases(shardStatus map[string]*par.Sha
 	return nil
 }
 
-func (checkpointer *DynamoCheckpoint) createTable() error {
+func (checkpointer *DynamoCheckpoint) createTable(ctx context.Context) error {
 	input := &dynamodb.CreateTableInput{
 		AttributeDefinitions: []types.AttributeDefinition{
 			{
@@ -641,7 +643,7 @@ func (checkpointer *DynamoCheckpoint) createTable() error {
 		},
 		TableName: aws.String(checkpointer.TableName),
 	}
-	_, err := checkpointer.svc.CreateTable(context.Background(), input)
+	_, err := checkpointer.svc.CreateTable(ctx, input)
 
 	return err
 }
@@ -652,11 +654,11 @@ func (checkpointer *DynamoCheckpoint) createTable() error {
 // still serves reads and writes, and other states are left to the calls that
 // follow, as before. A response without a table description is taken as an
 // existing, usable table, since there is no status to wait for.
-func (checkpointer *DynamoCheckpoint) describeTable() (exists, usable bool, err error) {
+func (checkpointer *DynamoCheckpoint) describeTable(ctx context.Context) (exists, usable bool, err error) {
 	input := &dynamodb.DescribeTableInput{
 		TableName: aws.String(checkpointer.TableName),
 	}
-	out, err := checkpointer.svc.DescribeTable(context.Background(), input)
+	out, err := checkpointer.svc.DescribeTable(ctx, input)
 	if err != nil {
 		var notFound *types.ResourceNotFoundException
 		if errors.As(err, &notFound) {
@@ -682,7 +684,7 @@ var (
 // waitUntilTableActive waits until the lease table is ACTIVE. A table that is
 // not visible yet (ResourceNotFoundException right after another worker
 // created it) is waited for as well.
-func (checkpointer *DynamoCheckpoint) waitUntilTableActive() error {
+func (checkpointer *DynamoCheckpoint) waitUntilTableActive(ctx context.Context) error {
 	checkpointer.log.Infof("Waiting for lease table %s to become ACTIVE", checkpointer.TableName)
 	waiter := dynamodb.NewTableExistsWaiter(checkpointer.svc, func(o *dynamodb.TableExistsWaiterOptions) {
 		o.MinDelay = tableActiveMinDelay
@@ -691,18 +693,18 @@ func (checkpointer *DynamoCheckpoint) waitUntilTableActive() error {
 	input := &dynamodb.DescribeTableInput{
 		TableName: aws.String(checkpointer.TableName),
 	}
-	if err := waiter.Wait(context.Background(), input, tableActiveTimeout); err != nil {
+	if err := waiter.Wait(ctx, input, tableActiveTimeout); err != nil {
 		return fmt.Errorf("wait for lease table %s to become ACTIVE: %w", checkpointer.TableName, err)
 	}
 	return nil
 }
 
-func (checkpointer *DynamoCheckpoint) conditionalUpdate(conditionExpression string, expressionAttributeValues map[string]types.AttributeValue, item map[string]types.AttributeValue) error {
+func (checkpointer *DynamoCheckpoint) conditionalUpdate(ctx context.Context, conditionExpression string, expressionAttributeValues map[string]types.AttributeValue, item map[string]types.AttributeValue) error {
 	if len(expressionAttributeValues) == 0 {
 		// DynamoDB rejects an empty map ("ExpressionAttributeValues must not be empty").
 		expressionAttributeValues = nil
 	}
-	return checkpointer.putItem(&dynamodb.PutItemInput{
+	return checkpointer.putItem(ctx, &dynamodb.PutItemInput{
 		ConditionExpression:       aws.String(conditionExpression),
 		TableName:                 aws.String(checkpointer.TableName),
 		Item:                      item,
@@ -710,13 +712,13 @@ func (checkpointer *DynamoCheckpoint) conditionalUpdate(conditionExpression stri
 	})
 }
 
-func (checkpointer *DynamoCheckpoint) putItem(input *dynamodb.PutItemInput) error {
-	_, err := checkpointer.svc.PutItem(context.Background(), input)
+func (checkpointer *DynamoCheckpoint) putItem(ctx context.Context, input *dynamodb.PutItemInput) error {
+	_, err := checkpointer.svc.PutItem(ctx, input)
 	return err
 }
 
-func (checkpointer *DynamoCheckpoint) getItem(shardID string) (map[string]types.AttributeValue, error) {
-	item, err := checkpointer.svc.GetItem(context.Background(), &dynamodb.GetItemInput{
+func (checkpointer *DynamoCheckpoint) getItem(ctx context.Context, shardID string) (map[string]types.AttributeValue, error) {
+	item, err := checkpointer.svc.GetItem(ctx, &dynamodb.GetItemInput{
 		TableName:      aws.String(checkpointer.TableName),
 		ConsistentRead: aws.Bool(true),
 		Key: map[string]types.AttributeValue{
@@ -734,8 +736,8 @@ func (checkpointer *DynamoCheckpoint) getItem(shardID string) (map[string]types.
 	return item.Item, err
 }
 
-func (checkpointer *DynamoCheckpoint) removeItem(shardID string) error {
-	_, err := checkpointer.svc.DeleteItem(context.Background(), &dynamodb.DeleteItemInput{
+func (checkpointer *DynamoCheckpoint) removeItem(ctx context.Context, shardID string) error {
+	_, err := checkpointer.svc.DeleteItem(ctx, &dynamodb.DeleteItemInput{
 		TableName: aws.String(checkpointer.TableName),
 		Key: map[string]types.AttributeValue{
 			chk.LeaseKeyKey: &types.AttributeValueMemberS{

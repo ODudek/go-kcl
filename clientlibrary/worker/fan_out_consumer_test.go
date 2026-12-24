@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -262,14 +263,15 @@ func (p *fanOutProcessor) waitFor(n string) {
 }
 
 type fanOutRun struct {
-	t    *testing.T
-	sc   *FanOutShardConsumer
-	kc   *fanOutKinesis
-	cp   *handOverCheckpointer
-	rp   *fanOutProcessor
-	stop chan struct{}
-	done chan error
-	logs *syncBuffer
+	t        *testing.T
+	sc       *FanOutShardConsumer
+	kc       *fanOutKinesis
+	cp       *handOverCheckpointer
+	rp       *fanOutProcessor
+	stopping context.Context
+	stop     func()
+	done     chan error
+	logs     *syncBuffer
 }
 
 // syncBuffer is a bytes.Buffer the consumer's goroutines can log to.
@@ -294,7 +296,7 @@ func (b *syncBuffer) String() string {
 // retrying within milliseconds. start runs it.
 func newFanOutRun(t *testing.T, rp *fanOutProcessor, kc *fanOutKinesis) *fanOutRun {
 	t.Helper()
-	r := &fanOutRun{t: t, kc: kc, cp: &handOverCheckpointer{}, rp: rp, stop: make(chan struct{}), done: make(chan error, 1), logs: &syncBuffer{}}
+	r := &fanOutRun{t: t, kc: kc, cp: &handOverCheckpointer{}, rp: rp, done: make(chan error, 1), logs: &syncBuffer{}}
 	cfg := handOverConfig().
 		WithInitialPositionInStream(config.TRIM_HORIZON).
 		WithLogger(logger.NewSlogLogger(slog.New(slog.NewJSONHandler(r.logs, nil))))
@@ -306,14 +308,15 @@ func newFanOutRun(t *testing.T, rp *fanOutProcessor, kc *fanOutKinesis) *fanOutR
 		}
 	})
 	r.sc.consumerARN = "arn:aws:kinesis:us-east-1:123456789012:stream/stream/consumer/app:1"
-	r.sc.stop = &r.stop
+	r.stopping, r.stop = context.WithCancel(context.Background())
+	t.Cleanup(r.stop)
 	r.sc.subscribeInterval = time.Millisecond
 	r.sc.subscribeBackoff = time.Millisecond
 	return r
 }
 
 func (r *fanOutRun) start() *fanOutRun {
-	go func() { r.done <- r.sc.getRecords() }()
+	go func() { r.done <- r.sc.getRecords(context.Background(), r.stopping) }()
 	return r
 }
 
@@ -450,7 +453,7 @@ func TestFanOutGetRecords_StopsOnAnErrorFromTheProcessor(t *testing.T) {
 // c1Checkpointer has a stored checkpoint, c1.
 type c1Checkpointer struct{ handOverCheckpointer }
 
-func (c *c1Checkpointer) FetchCheckpoint(s *par.ShardStatus) error {
+func (c *c1Checkpointer) FetchCheckpoint(ctx context.Context, s *par.ShardStatus) error {
 	s.SetCheckpoint("c1")
 	return nil
 }
@@ -499,7 +502,7 @@ func TestFanOutGetRecords_EndBeforeTheFirstEventResumesAtTheStart(t *testing.T) 
 			}, closeShard)
 			r := newFanOutRun(t, rp, kc)
 			tc.setup(r)
-			go func() { r.done <- r.sc.getRecords() }()
+			go func() { r.done <- r.sc.getRecords(context.Background(), r.stopping) }()
 
 			select {
 			case err := <-r.done:
@@ -733,13 +736,13 @@ type slowRenewal struct {
 	renewedAfterRelease bool
 }
 
-func (c *slowRenewal) GetLease(s *par.ShardStatus, worker string) error {
+func (c *slowRenewal) GetLease(ctx context.Context, s *par.ShardStatus, worker string) error {
 	c.once.Do(func() { close(c.started) })
 	<-c.finish
 	c.mu.Lock()
 	c.renewedAfterRelease = c.renewedAfterRelease || c.released
 	c.mu.Unlock()
-	return c.handOverCheckpointer.GetLease(s, worker)
+	return c.handOverCheckpointer.GetLease(ctx, s, worker)
 }
 
 // A renewal that finished after the release would lease the shard again.
@@ -749,7 +752,7 @@ func TestFanOutGetRecords_ReleasesTheLeaseAfterARenewalInProgress(t *testing.T) 
 	r.sc.checkpointer = cp
 	r.start()
 	<-cp.started
-	close(r.stop)
+	r.stop()
 
 	select {
 	case <-r.done:
@@ -808,7 +811,7 @@ func TestFanOutGetRecords_WaitsEndOnShutdownOrClaim(t *testing.T) {
 				time.Sleep(5 * time.Millisecond) // get to the wait; it must end from anywhere
 
 				if end == kcl.REQUESTED {
-					close(r.stop)
+					r.stop()
 				} else {
 					r.cp.claim()
 				}
@@ -847,11 +850,11 @@ func TestProcessRecords_WithoutMillisBehindLatest(t *testing.T) {
 	sc.mService = m
 	records := []types.Record{{SequenceNumber: aws.String("1"), PartitionKey: aws.String("k"), Data: []byte("x")}}
 
-	require.NoError(t, sc.processRecords(time.Now(), records, nil, nil))
+	require.NoError(t, sc.processRecords(t.Context(), time.Now(), records, nil, nil))
 	assert.Zero(t, got.MillisBehindLatest)
 	assert.Empty(t, m.reported, "unknown isn't reported as caught up")
 
-	require.NoError(t, sc.processRecords(time.Now(), records, aws.Int64(7), nil))
+	require.NoError(t, sc.processRecords(t.Context(), time.Now(), records, aws.Int64(7), nil))
 	assert.Equal(t, int64(7), got.MillisBehindLatest)
 	assert.Equal(t, []float64{7}, m.reported)
 }
@@ -902,7 +905,7 @@ func TestFetchConsumerARN_WaitsForAConsumerRegisteredByAnotherWorker(t *testing.
 	cfg := newTestConfig().WithLogger(logger.NewSlogLogger(slog.New(slog.NewJSONHandler(logs, nil))))
 	w := NewWorker(nil, cfg).WithKinesis(client)
 
-	got, err := w.fetchConsumerARNWithRetry()
+	got, err := w.fetchConsumerARNWithRetry(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, arn, got)
 	assert.Equal(t, 1, registered)

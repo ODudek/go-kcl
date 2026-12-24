@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -265,16 +266,16 @@ func reshardConfig(worker string, position config.InitialPositionInStream) *conf
 func redisCheckpointer(t *testing.T, mr *miniredis.Miniredis, cfg *config.KinesisClientLibConfiguration) chk.Checkpointer {
 	t.Helper()
 	cp := chkredis.NewRedisCheckpoint(cfg, chkredis.RedisConfig{Address: mr.Addr()})
-	require.NoError(t, cp.Init())
+	require.NoError(t, cp.Init(t.Context()))
 	return cp
 }
 
 func startWorker(t *testing.T, stream *fakeStream, cp chk.Checkpointer, cfg *config.KinesisClientLibConfiguration, log *recordLog) (stop func()) {
 	t.Helper()
 	w := NewWorker(log, cfg).WithKinesis(stream.client()).WithCheckpointer(cp)
-	require.NoError(t, w.Start())
+	require.NoError(t, w.Start(t.Context()))
 	var once sync.Once
-	stop = func() { once.Do(w.Shutdown) }
+	stop = func() { once.Do(func() { assert.NoError(t, w.Shutdown(context.Background())) }) }
 	t.Cleanup(stop)
 	return stop
 }
@@ -283,7 +284,7 @@ func startWorker(t *testing.T, stream *fakeStream, cp chk.Checkpointer, cfg *con
 func storedRow(t *testing.T, cp chk.Checkpointer, id string) *par.ShardStatus {
 	t.Helper()
 	shard := &par.ShardStatus{ID: id, Mux: &sync.RWMutex{}}
-	if err := cp.FetchCheckpoint(shard); !errors.Is(err, chk.ErrSequenceIDNotFound) {
+	if err := cp.FetchCheckpoint(t.Context(), shard); !errors.Is(err, chk.ErrSequenceIDNotFound) {
 		require.NoError(t, err)
 	}
 	return shard
@@ -446,9 +447,9 @@ func TestResharding_TrimmedUnfinishedParentDoesNotBlock(t *testing.T) {
 	previous := reshardConfig("worker-0", config.LATEST)
 	old := redisCheckpointer(t, mr, previous)
 	p := storedRow(t, old, "p")
-	require.NoError(t, old.GetLease(p, "worker-0"))
+	require.NoError(t, old.GetLease(t.Context(), p, "worker-0"))
 	p.SetCheckpoint("17")
-	require.NoError(t, old.CheckpointSequence(p))
+	require.NoError(t, old.CheckpointSequence(t.Context(), p))
 
 	cfg := reshardConfig("worker-1", config.LATEST)
 	startWorker(t, stream, redisCheckpointer(t, mr, cfg), cfg, log)
@@ -487,14 +488,14 @@ type endFailingCheckpointer struct {
 	failed   int
 }
 
-func (c *endFailingCheckpointer) CheckpointSequence(s *par.ShardStatus) error {
+func (c *endFailingCheckpointer) CheckpointSequence(ctx context.Context, s *par.ShardStatus) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if s.GetCheckpoint() == chk.ShardEnd && c.failed < c.failures {
 		c.failed++
 		return errStoreTimeout
 	}
-	return c.Checkpointer.CheckpointSequence(s)
+	return c.Checkpointer.CheckpointSequence(ctx, s)
 }
 
 func (c *endFailingCheckpointer) attempts() int {
@@ -582,7 +583,7 @@ func TestResharding_AnotherWorkerTakesTheChildAfterTheParentPoll(t *testing.T) {
 	cfg := reshardConfig("worker-1", config.TRIM_HORIZON).WithFailoverTimeMillis(60000)
 	other := redisCheckpointer(t, mr, reshardConfig("worker-2", config.TRIM_HORIZON).WithFailoverTimeMillis(60000))
 	p := storedRow(t, other, "p")
-	require.NoError(t, other.GetLease(p, "worker-2"))
+	require.NoError(t, other.GetLease(t.Context(), p, "worker-2"))
 
 	cfg.ParentShardPollIntervalMillis = 50
 	log := &recordLog{}
@@ -591,7 +592,7 @@ func TestResharding_AnotherWorkerTakesTheChildAfterTheParentPoll(t *testing.T) {
 	require.Empty(t, log.all())
 
 	p.SetCheckpoint(chk.ShardEnd)
-	require.NoError(t, other.CheckpointSequence(p))
+	require.NoError(t, other.CheckpointSequence(t.Context(), p))
 	log.waitFor(t, "a/0")
 	time.Sleep(100 * time.Millisecond)
 	settled := stream.syncs()
@@ -605,9 +606,9 @@ func TestSyncShard_ReadsBothParents(t *testing.T) {
 	stream.add("b")
 	stream.add("m", "a", "b")
 	w := NewWorker(&recordLog{}, reshardConfig("worker-1", config.LATEST)).WithKinesis(stream.client()).WithCheckpointer(&fakeCheckpointer{})
-	require.NoError(t, w.initialize())
+	require.NoError(t, w.initialize(t.Context()))
 
-	require.NoError(t, w.syncShard())
+	require.NoError(t, w.syncShard(t.Context()))
 
 	require.Len(t, w.shardStatus, 3)
 	assert.Equal(t, []string{"a", "b"}, parentIDs(w.shardStatus["m"]))

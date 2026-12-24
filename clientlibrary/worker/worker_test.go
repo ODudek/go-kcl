@@ -18,11 +18,11 @@ func newTestConfig() *config.KinesisClientLibConfiguration {
 func TestStart_RequiresAKinesisClient(t *testing.T) {
 	w := NewWorker(nil, newTestConfig()).WithCheckpointer(&fakeCheckpointer{})
 
-	assert.ErrorIs(t, w.Start(), ErrNoKinesisClient)
+	assert.ErrorIs(t, w.Start(t.Context()), ErrNoKinesisClient)
 }
 
 func TestStart_RequiresACheckpointer(t *testing.T) {
 	w := NewWorker(nil, newTestConfig()).WithKinesis(kinesis.New(kinesis.Options{Region: "us-east-1"}))
 
-	assert.ErrorIs(t, w.Start(), ErrNoCheckpointer)
+	assert.ErrorIs(t, w.Start(t.Context()), ErrNoCheckpointer)
 }

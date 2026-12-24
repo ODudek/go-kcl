@@ -60,7 +60,6 @@ var (
 type PollingShardConsumer struct {
 	commonShardConsumer
 	streamName    string
-	stop          *chan struct{}
 	consumerID    string
 	mService      metrics.MonitoringService
 	currTime      time.Time
@@ -71,7 +70,7 @@ type PollingShardConsumer struct {
 }
 
 func (sc *PollingShardConsumer) getShardIterator(ctx context.Context) (*string, error) {
-	startPosition, err := sc.getStartingPosition()
+	startPosition, err := sc.getStartingPosition(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -94,16 +93,16 @@ func (sc *PollingShardConsumer) getShardIterator(ctx context.Context) (*string, 
 
 // getRecords continuously poll one shard for data record
 // Precondition: it currently has the lease on the shard.
-func (sc *PollingShardConsumer) getRecords() error {
-	ctx, cancelFunc := context.WithCancel(context.Background())
+func (sc *PollingShardConsumer) getRecords(ctx, stopping context.Context) error {
+	renewing, stopRenewing := context.WithCancel(ctx)
 	var renewal sync.WaitGroup
 	defer func() {
-		// cancel renewLease() and wait for a renewal in progress: finishing
+		// end renewLease() and wait for a renewal in progress: finishing
 		// after the release, it would lease the shard again with nobody
 		// consuming it.
-		cancelFunc()
+		stopRenewing()
 		renewal.Wait()
-		sc.releaseLease(sc.shard.ID)
+		sc.releaseLease(ctx)
 	}()
 
 	log := sc.kclConfig.Logger
@@ -114,15 +113,12 @@ func (sc *PollingShardConsumer) getRecords() error {
 	// holds up a shutdown or a handover; the check at the top of the loop then
 	// handles it. It is set up before the first call, so a shutdown doesn't
 	// wait for that one either.
-	reads, stopReads := context.WithCancel(ctx)
+	reads, stopReads := context.WithCancel(stopping)
 	defer stopReads()
-	go func() {
-		select {
-		case <-*sc.stop:
-			stopReads()
-		case <-reads.Done():
-		}
-	}()
+	// processing is what the record processor gets. A shutdown or a claim leaves
+	// it alone, so the batch in progress can be finished.
+	processing, stopProcessing := context.WithCancel(ctx)
+	defer stopProcessing()
 
 	shardIterator, err := sc.getShardIterator(reads)
 	if err != nil {
@@ -137,12 +133,13 @@ func (sc *PollingShardConsumer) getRecords() error {
 
 	// Start processing events and notify record processor on shard and starting checkpoint
 	input := &kcl.InitializationInput{
+		Context:                processing,
 		ShardId:                sc.shard.ID,
 		ExtendedSequenceNumber: &kcl.ExtendedSequenceNumber{SequenceNumber: aws.String(sc.shard.GetCheckpoint())},
 	}
 	sc.recordProcessor.Initialize(input)
 
-	recordCheckpointer := NewRecordProcessorCheckpoint(sc.shard, sc.checkpointer)
+	recordCheckpointer := NewRecordProcessorCheckpoint(ctx, sc.shard, sc.checkpointer)
 	retriedErrors := 0
 
 	// define API call rate limit starting window
@@ -154,7 +151,11 @@ func (sc *PollingShardConsumer) getRecords() error {
 	// starting async lease renewal thread; a renewal failure cancels reads
 	leaseRenewalErrChan := make(chan error, 1)
 	renewal.Go(func() {
-		leaseRenewalErrChan <- sc.renewLease(ctx)
+		err := sc.renewLease(ctx, renewing)
+		leaseRenewalErrChan <- err
+		if leaseLost(err) {
+			stopProcessing()
+		}
 		stopReads()
 	})
 	// WithMaxRecords enforces the Kinesis range; the field can also be set
@@ -183,17 +184,20 @@ func (sc *PollingShardConsumer) getRecords() error {
 		// Checked before every read, including after each retry wait, so a
 		// shutdown or a handover isn't held up until the retries run out.
 		select {
-		case <-*sc.stop:
-			shutdownInput := &kcl.ShutdownInput{ShutdownReason: kcl.REQUESTED, Checkpointer: recordCheckpointer}
-			sc.recordProcessor.Shutdown(shutdownInput)
-			return nil
 		case leaseRenewalErr := <-leaseRenewalErrChan:
 			if isShardClaimed(leaseRenewalErr) {
-				sc.handOverClaimedShard(recordCheckpointer)
+				sc.handOverClaimedShard(ctx, recordCheckpointer)
 				return nil
 			}
-			return leaseRenewalErr
+			if leaseRenewalErr != nil {
+				return leaseRenewalErr
+			}
+			// The renewal was cancelled with ctx, and so was stopping.
 		default:
+		}
+		if stopping.Err() != nil {
+			sc.shutdownProcessor(ctx, kcl.REQUESTED, recordCheckpointer)
+			return nil
 		}
 
 		getRecordsStartTime := time.Now()
@@ -272,7 +276,16 @@ func (sc *PollingShardConsumer) getRecords() error {
 		// reset the retry count after success
 		retriedErrors = 0
 
-		if err := sc.processRecords(getRecordsStartTime, getResp.Records, getResp.MillisBehindLatest, recordCheckpointer); err != nil {
+		err = sc.processRecords(processing, getRecordsStartTime, getResp.Records, getResp.MillisBehindLatest, recordCheckpointer)
+		if processing.Err() != nil {
+			// The lease is lost or the shutdown has run out of time. The record
+			// processor may have given up on the batch, even if it returned no
+			// error, so this must not be taken for the end of the shard. The check
+			// at the top of the loop ends the consumer.
+			log.Infof("Processing records from shard %s was interrupted. Error: %+v", sc.shard.ID, err)
+			continue
+		}
+		if err != nil {
 			log.Errorf("Error processing records from shard %s: %+v", sc.shard.ID, err)
 			return err
 		}
@@ -280,8 +293,7 @@ func (sc *PollingShardConsumer) getRecords() error {
 		// The shard has been closed, so no new records can be read from it
 		if getResp.NextShardIterator == nil {
 			log.Infof("Shard %s closed", sc.shard.ID)
-			shutdownInput := &kcl.ShutdownInput{ShutdownReason: kcl.TERMINATE, Checkpointer: recordCheckpointer}
-			sc.recordProcessor.Shutdown(shutdownInput)
+			sc.shutdownProcessor(ctx, kcl.TERMINATE, recordCheckpointer)
 			return nil
 		}
 		shardIterator = getResp.NextShardIterator
@@ -361,7 +373,11 @@ func (sc *PollingShardConsumer) callGetRecordsAPI(ctx context.Context, gri *kine
 	return getResp, 0, err
 }
 
-func (sc *PollingShardConsumer) renewLease(ctx context.Context) error {
+// renewLease renews the lease every LeaseRefreshWaitTime until renewing is
+// cancelled (it then returns nil), or until the lease can't be renewed any more,
+// and returns why. A renewal in progress is only cut off when ctx is cancelled:
+// one that was cut off may still be applied, after the lease has been released.
+func (sc *PollingShardConsumer) renewLease(ctx, renewing context.Context) error {
 	log := sc.kclConfig.Logger
 	renewDuration := time.Duration(sc.kclConfig.LeaseRefreshWaitTime) * time.Millisecond
 	for {
@@ -369,7 +385,7 @@ func (sc *PollingShardConsumer) renewLease(ctx context.Context) error {
 		select {
 		case <-timer.C:
 			log.Debugf("Refreshing lease on shard: %s for worker: %s", sc.shard.ID, sc.consumerID)
-			err := sc.checkpointer.GetLease(sc.shard, sc.consumerID)
+			err := sc.checkpointer.GetLease(ctx, sc.shard, sc.consumerID)
 			if err != nil {
 				if isShardClaimed(err) {
 					// Expected with lease stealing: getRecords hands the shard over.
@@ -388,7 +404,7 @@ func (sc *PollingShardConsumer) renewLease(ctx context.Context) error {
 			}
 			// log metric for renewed lease for worker
 			sc.mService.LeaseRenewed(sc.shard.ID)
-		case <-ctx.Done():
+		case <-renewing.Done():
 			// clean up timer resources
 			if !timer.Stop() {
 				<-timer.C

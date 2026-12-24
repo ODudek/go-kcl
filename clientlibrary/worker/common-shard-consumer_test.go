@@ -56,7 +56,7 @@ func TestProcessRecords_MalformedAggregatedRecordDoesNotDropTheBatch(t *testing.
 	}
 
 	require.NotPanics(t, func() {
-		require.NoError(t, sc.processRecords(time.Now(), records, aws.Int64(0), nil))
+		require.NoError(t, sc.processRecords(t.Context(), time.Now(), records, aws.Int64(0), nil))
 	})
 
 	require.Len(t, processor.batches, 1)

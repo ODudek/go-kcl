@@ -22,9 +22,16 @@
 // Applications must implement IRecordProcessor and IRecordProcessorFactory to
 // consume records from a Kinesis stream. The library manages the lifecycle:
 // Initialize -> ProcessRecords (repeated) -> Shutdown.
+//
+// The inputs of these methods carry a Context field, as http.Request carries
+// its context, instead of the methods taking one as their first parameter. The
+// inputs are the calls' parameters and live no longer than the call, so the
+// usual advice against contexts in structs doesn't apply, and record processors
+// that don't need the context are not affected by it.
 package interfaces
 
 import (
+	"context"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -58,6 +65,12 @@ type (
 	// InitializationInput provides information to the record processor when it
 	// starts processing a new shard. Passed to IRecordProcessor.Initialize.
 	InitializationInput struct {
+		// Context is the one ProcessRecords gets, see ProcessRecordsInput.Context.
+		// It stays valid after Initialize has returned, until the worker is done
+		// with the shard, so it also suits what the record processor starts here
+		// and runs for as long as it has the shard.
+		Context context.Context
+
 		// ShardId is the unique identifier of the shard this processor is responsible for.
 		ShardId string
 
@@ -70,6 +83,19 @@ type (
 	// with metadata and a checkpointer for tracking progress. Passed to
 	// IRecordProcessor.ProcessRecords.
 	ProcessRecordsInput struct {
+		// Context is cancelled when finishing the batch is pointless or has taken
+		// too long: this worker has lost the shard's lease, so another worker
+		// reads the same records, or the worker's shutdown has run out of time.
+		// ProcessRecords should then return promptly, with any error or nil.
+		//
+		// It is not cancelled when the worker starts to shut down, nor when
+		// another worker claims the shard (lease stealing). The batch may be
+		// finished and checkpointed then, and Shutdown is called after it.
+		//
+		// Checkpointer doesn't take a context: it can be used until the worker's
+		// shutdown has run out of time.
+		Context context.Context
+
 		// CacheEntryTime is when the batch was received from Kinesis.
 		CacheEntryTime *time.Time
 
@@ -91,6 +117,11 @@ type (
 	// ShutdownInput provides information and capabilities when a record processor
 	// is being shut down. Passed to IRecordProcessor.Shutdown.
 	ShutdownInput struct {
+		// Context is valid throughout a graceful shutdown, whatever the
+		// ShutdownReason, and is only cancelled when the worker's shutdown has run
+		// out of time. Checkpointer stops working at that point too.
+		Context context.Context
+
 		// ShutdownReason indicates why this processor is shutting down.
 		ShutdownReason ShutdownReason
 

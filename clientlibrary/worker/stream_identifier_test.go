@@ -209,10 +209,10 @@ func TestWorker_IdentifiesTheStream(t *testing.T) {
 			}
 			w := NewWorker(&recordLog{}, cfg).WithKinesis(client).
 				WithCheckpointer(redisCheckpointer(t, miniredis.RunT(t), cfg))
-			require.NoError(t, w.Start())
+			require.NoError(t, w.Start(t.Context()))
 			read := assert.Eventually(t, func() bool { return len(k.requests()[tc.last]) > 0 },
 				10*time.Second, 5*time.Millisecond, "the shard was never read")
-			w.Shutdown()
+			require.NoError(t, w.Shutdown(t.Context()))
 
 			if read {
 				assert.Equal(t, tc.want, k.requests())
@@ -237,7 +237,7 @@ func TestWorker_LabelsMetricsWithTheStreamName(t *testing.T) {
 	cfg := newTestConfig().WithStreamARN(testStreamARN).WithMonitoringService(m)
 	w := NewWorker(nil, cfg).WithKinesis((&fakeStream{}).client()).WithCheckpointer(&fakeCheckpointer{})
 
-	require.NoError(t, w.initialize())
+	require.NoError(t, w.initialize(t.Context()))
 
 	assert.Equal(t, "stream", m.stream)
 }

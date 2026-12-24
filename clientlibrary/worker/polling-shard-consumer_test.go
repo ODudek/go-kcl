@@ -357,12 +357,13 @@ func TestPollingShardConsumer_checkCoolOffPeriod(t *testing.T) {
 // A renewal that finished after the release would lease the shard again.
 func TestPollingConsumer_ReleasesTheLeaseAfterARenewalInProgress(t *testing.T) {
 	cp := &slowRenewal{started: make(chan struct{}), finish: make(chan struct{})}
-	stop := make(chan struct{})
-	sc := newScriptedConsumer(&idleKinesis{}, cp, &shutdownProcessor{}, &stop)
+	stopping, stop := context.WithCancel(context.Background())
+	defer stop()
+	sc := newScriptedConsumer(&idleKinesis{}, cp, &shutdownProcessor{})
 	done := make(chan error, 1)
-	go func() { done <- sc.getRecords() }()
+	go func() { done <- sc.getRecords(context.Background(), stopping) }()
 	<-cp.started
-	close(stop)
+	stop()
 
 	select {
 	case <-done:

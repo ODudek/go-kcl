@@ -20,6 +20,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"sync"
 
@@ -43,6 +44,11 @@ type (
 	// The library creates one instance per shard assignment and passes it to the
 	// IRecordProcessor lifecycle methods.
 	RecordProcessorCheckpointer struct {
+		// ctx is the context of the writes. It is kept here because
+		// IRecordProcessorCheckpointer doesn't take one: when a checkpoint is cut
+		// off is up to the worker, and a record processor that passed the context
+		// of a batch would lose the last checkpoint.
+		ctx        context.Context
 		shard      *par.ShardStatus
 		checkpoint chk.Checkpointer
 
@@ -57,9 +63,10 @@ type (
 var errNoPreparedCheckpoint = errors.New("no checkpoint prepared")
 
 // NewRecordProcessorCheckpoint creates a new checkpointer for the given shard
-// that persists progress via the provided Checkpointer backend.
-func NewRecordProcessorCheckpoint(shard *par.ShardStatus, checkpoint chk.Checkpointer) kcl.IRecordProcessorCheckpointer {
+// that persists progress via the provided Checkpointer backend, for as long as ctx is valid.
+func NewRecordProcessorCheckpoint(ctx context.Context, shard *par.ShardStatus, checkpoint chk.Checkpointer) kcl.IRecordProcessorCheckpointer {
 	return &RecordProcessorCheckpointer{
+		ctx:        ctx,
 		shard:      shard,
 		checkpoint: checkpoint,
 	}
@@ -89,7 +96,7 @@ func (rc *RecordProcessorCheckpointer) Checkpoint(sequenceNumber *string) error 
 	checkpoint := checkpointValue(sequenceNumber)
 	previous := rc.swapCheckpoint(checkpoint)
 
-	if err := rc.checkpoint.CheckpointSequence(rc.shard); err != nil {
+	if err := rc.checkpoint.CheckpointSequence(rc.ctx, rc.shard); err != nil {
 		rc.restoreCheckpoint(checkpoint, previous)
 		return err
 	}

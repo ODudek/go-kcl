@@ -36,8 +36,17 @@ import (
 	"github.com/ODudek/go-kcl/internal/kpl"
 )
 
+// releaseTimeout bounds the release of a lease, which doesn't depend on any
+// other context, see releaseLease. It is well within the default lease duration,
+// after which the release would make no difference.
+const releaseTimeout = 5 * time.Second
+
 type shardConsumer interface {
-	getRecords() error
+	// getRecords reads the shard until it ends, the lease is lost or stopping is
+	// cancelled. ctx is cancelled when a shutdown has run out of time: it is the
+	// context of everything a graceful shutdown must let finish. stopping is
+	// derived from it.
+	getRecords(ctx, stopping context.Context) error
 }
 
 // KinesisSubscriberGetter abstracts the Kinesis API operations required by shard consumers.
@@ -63,8 +72,17 @@ type commonShardConsumer struct {
 	startAtTrimHorizon bool
 }
 
-// Cleanup the internal lease cache
-func (sc *commonShardConsumer) releaseLease(shard string) {
+// releaseLease cleans up the internal lease cache and releases the lease in the
+// store. The consumer calls it last, when the record processor has returned and
+// no renewal is in progress.
+//
+// That makes it safe, and worth doing, even when the shutdown has run out of
+// time and ctx has been cancelled, so only the values of ctx are used. What isn't
+// safe is releasing the lease of a record processor that is still running:
+// another worker would read the same records at once. Shutdown therefore leaves
+// such a shard alone. Its lease isn't renewed any more and expires, unless the
+// record processor returns first.
+func (sc *commonShardConsumer) releaseLease(ctx context.Context) {
 	log := sc.kclConfig.Logger
 	log.Infof("Release lease for shard %s", sc.shard.ID)
 	sc.shard.SetLeaseOwner("")
@@ -73,7 +91,9 @@ func (sc *commonShardConsumer) releaseLease(shard string) {
 	// another worker holds by now is not ours to release; any other failure
 	// leaves the shard leased to this worker until the lease expires or the
 	// worker leases it again.
-	if err := sc.checkpointer.RemoveLeaseOwner(sc.shard.ID); err != nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	if err := sc.checkpointer.RemoveLeaseOwner(ctx, sc.shard.ID); err != nil {
 		if errors.As(err, &chk.ErrLeaseNotAcquired{}) {
 			log.Debugf("Failed to release shard lease or shard: %s Error: %+v", sc.shard.ID, err)
 		} else {
@@ -82,7 +102,7 @@ func (sc *commonShardConsumer) releaseLease(shard string) {
 	}
 
 	// reporting lease lose metrics
-	sc.mService.DeleteMetricMillisBehindLatest(shard)
+	sc.mService.DeleteMetricMillisBehindLatest(sc.shard.ID)
 	sc.mService.LeaseLost(sc.shard.ID)
 }
 
@@ -115,9 +135,20 @@ func isShardClaimed(err error) bool {
 // so the processor can release its resources; a checkpoint it makes then fails
 // with ErrLeaseNotAcquired (both checkpointers only write while this worker
 // holds the lease), and the release leaves the new owner's lease alone.
-func (sc *commonShardConsumer) handOverClaimedShard(recordCheckpointer kcl.IRecordProcessorCheckpointer) {
+func (sc *commonShardConsumer) handOverClaimedShard(ctx context.Context, recordCheckpointer kcl.IRecordProcessorCheckpointer) {
 	sc.kclConfig.Logger.Infof("Shard %s was claimed by another worker, handing it over", sc.shard.ID)
-	sc.recordProcessor.Shutdown(&kcl.ShutdownInput{ShutdownReason: kcl.ZOMBIE, Checkpointer: recordCheckpointer})
+	sc.shutdownProcessor(ctx, kcl.ZOMBIE, recordCheckpointer)
+}
+
+func (sc *commonShardConsumer) shutdownProcessor(ctx context.Context, reason kcl.ShutdownReason, recordCheckpointer kcl.IRecordProcessorCheckpointer) {
+	sc.recordProcessor.Shutdown(&kcl.ShutdownInput{Context: ctx, ShutdownReason: reason, Checkpointer: recordCheckpointer})
+}
+
+// leaseLost reports whether a lease renewal that ended with err means that the
+// shard is gone and processing it is pointless. After a claim it isn't: the
+// lease is still held, and the shard is handed over between two batches.
+func leaseLost(err error) bool {
+	return err != nil && !isShardClaimed(err)
 }
 
 // canRetryLeaseRenewal reports whether a failed lease renewal can be tried
@@ -135,8 +166,8 @@ func (sc *commonShardConsumer) canRetryLeaseRenewal(err error, retryAt time.Time
 // getStartingPosition gets kinesis stating position.
 // First try to fetch checkpoint. If checkpoint is not found use InitialPositionInStream,
 // except that startAtTrimHorizon turns LATEST into TRIM_HORIZON.
-func (sc *commonShardConsumer) getStartingPosition() (*types.StartingPosition, error) {
-	err := sc.checkpointer.FetchCheckpoint(sc.shard)
+func (sc *commonShardConsumer) getStartingPosition(ctx context.Context) (*types.StartingPosition, error) {
+	err := sc.checkpointer.FetchCheckpoint(ctx, sc.shard)
 	if err != nil && err != chk.ErrSequenceIDNotFound {
 		return nil, err
 	}
@@ -175,7 +206,9 @@ func (sc *commonShardConsumer) getStartingPosition() (*types.StartingPosition, e
 	}, nil
 }
 
-func (sc *commonShardConsumer) processRecords(getRecordsStartTime time.Time, records []types.Record, millisBehindLatest *int64, recordCheckpointer kcl.IRecordProcessorCheckpointer) error {
+// processRecords delivers a batch to the record processor. ctx is the one the
+// record processor gets.
+func (sc *commonShardConsumer) processRecords(ctx context.Context, getRecordsStartTime time.Time, records []types.Record, millisBehindLatest *int64, recordCheckpointer kcl.IRecordProcessorCheckpointer) error {
 	log := sc.kclConfig.Logger
 
 	getRecordsTime := time.Since(getRecordsStartTime).Milliseconds()
@@ -191,6 +224,7 @@ func (sc *commonShardConsumer) processRecords(getRecordsStartTime time.Time, rec
 	}
 
 	input := &kcl.ProcessRecordsInput{
+		Context:            ctx,
 		Records:            dars,
 		MillisBehindLatest: aws.ToInt64(millisBehindLatest),
 		Checkpointer:       recordCheckpointer,

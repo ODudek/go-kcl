@@ -63,12 +63,12 @@ func TestWorkerInjectCheckpointer(t *testing.T) {
 		WithKinesis(kc).
 		WithCheckpointer(checkpointer)
 
-	err := worker.Start()
+	err := worker.Start(context.Background())
 	assert.Nil(t, err)
 
 	// wait a few seconds before shutdown processing
 	time.Sleep(30 * time.Second)
-	worker.Shutdown()
+	assert.NoError(t, worker.Shutdown(context.Background()))
 
 	// verify the checkpointer after graceful shutdown
 	status := &par.ShardStatus{
@@ -76,7 +76,7 @@ func TestWorkerInjectCheckpointer(t *testing.T) {
 		Mux: &sync.RWMutex{},
 	}
 
-	_ = checkpointer.FetchCheckpoint(status)
+	_ = checkpointer.FetchCheckpoint(context.Background(), status)
 
 	// checkpointer should be the same
 	assert.NotEmpty(t, status.Checkpoint)
@@ -120,12 +120,12 @@ func TestWorkerInjectKinesis(t *testing.T) {
 		WithKinesis(kc).
 		WithCheckpointer(newDynamoCheckpoint(t, kclConfig))
 
-	err = worker.Start()
+	err = worker.Start(context.Background())
 	assert.Nil(t, err)
 
 	// wait a few seconds before shutdown processing
 	time.Sleep(30 * time.Second)
-	worker.Shutdown()
+	assert.NoError(t, worker.Shutdown(context.Background()))
 }
 
 func TestWorkerInjectKinesisAndCheckpointer(t *testing.T) {
@@ -166,10 +166,10 @@ func TestWorkerInjectKinesisAndCheckpointer(t *testing.T) {
 		WithKinesis(kc).
 		WithCheckpointer(checkpointer)
 
-	err = worker.Start()
+	err = worker.Start(context.Background())
 	assert.Nil(t, err)
 
 	// wait a few seconds before shutdown processing
 	time.Sleep(30 * time.Second)
-	worker.Shutdown()
+	assert.NoError(t, worker.Shutdown(context.Background()))
 }

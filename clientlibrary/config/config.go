@@ -99,8 +99,10 @@ const (
 	// DefaultInitialLeaseTableWriteCapacity The Amazon DynamoDB table used for tracking leases will be provisioned with this write capacity.
 	DefaultInitialLeaseTableWriteCapacity = 10
 
-	// DefaultShutdownGraceMillis The amount of milliseconds to wait before graceful shutdown forcefully terminates.
-	DefaultShutdownGraceMillis = 5000
+	// DefaultShutdownGraceMillis The number of milliseconds Worker.Run waits for a graceful shutdown. It leaves
+	// room for the batch in progress, up to DefaultMaxRecords records, and the last checkpoint, and fits in the 30
+	// seconds Kubernetes and Amazon ECS give a process by default between SIGTERM and SIGKILL.
+	DefaultShutdownGraceMillis = 20000
 
 	// DefaultEnableLeaseStealing Lease stealing defaults to false for backwards compatibility.
 	DefaultEnableLeaseStealing = false
@@ -233,7 +235,10 @@ type (
 		// RegionName is the region of the clients that the awsclients package builds, for Kinesis and DynamoDB alike.
 		RegionName string
 
-		// ShutdownGraceMillis The number of milliseconds before graceful shutdown terminates forcefully
+		// ShutdownGraceMillis The number of milliseconds Worker.Run waits, once its context is cancelled, for the
+		// record processors to finish their batch, checkpoint and shut down. Then their contexts are cancelled and
+		// Run returns an error. 0 means no limit. It should be shorter than the time the process has between being
+		// told to stop and being killed. Worker.Shutdown doesn't use it, its context sets the limit.
 		ShutdownGraceMillis int
 
 		// Operation parameters

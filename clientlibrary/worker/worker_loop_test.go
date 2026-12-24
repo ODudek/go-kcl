@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -42,7 +43,7 @@ func newAcquireWorker(cfg *config.KinesisClientLibConfiguration, ids []string, o
 func TestAcquireLeases_SingleWorkerTakesEveryFreeShard(t *testing.T) {
 	w, cp := newAcquireWorker(nil, []string{"s1", "s2", "s3", "s4"}, nil, false)
 
-	got := w.acquireLeases()
+	got := w.acquireLeases(t.Context(), t.Context())
 
 	assert.Len(t, got, 4)
 	assert.ElementsMatch(t, []string{"s1", "s2", "s3", "s4"}, cp.leased)
@@ -52,14 +53,14 @@ func TestAcquireLeases_TakesOnlyItsFairShare(t *testing.T) {
 	w, _ := newAcquireWorker(nil, []string{"s1", "s2", "s3", "s4"},
 		map[string]string{"s1": "worker-2", "s2": "worker-2"}, false)
 
-	assert.Len(t, w.acquireLeases(), 2, "4 shards over 2 workers")
+	assert.Len(t, w.acquireLeases(t.Context(), t.Context()), 2, "4 shards over 2 workers")
 }
 
 func TestAcquireLeases_FairShareRoundsUp(t *testing.T) {
 	w, _ := newAcquireWorker(nil, []string{"s1", "s2", "s3", "s4", "s5"},
 		map[string]string{"s1": "worker-2"}, false)
 
-	assert.Len(t, w.acquireLeases(), 3, "ceil(5/2)")
+	assert.Len(t, w.acquireLeases(t.Context(), t.Context()), 3, "ceil(5/2)")
 }
 
 // An owner whose lease has expired is not an active worker: its shards are
@@ -68,14 +69,14 @@ func TestAcquireLeases_ExpiredOwnerIsNotAnActiveWorker(t *testing.T) {
 	w, _ := newAcquireWorker(nil, []string{"s1", "s2", "s3", "s4"},
 		map[string]string{"s1": "worker-2", "s2": "worker-2"}, true)
 
-	assert.Len(t, w.acquireLeases(), 4)
+	assert.Len(t, w.acquireLeases(t.Context(), t.Context()), 4)
 }
 
 func TestAcquireLeases_RespectsMaxLeasesForWorker(t *testing.T) {
 	cfg := config.NewKinesisClientLibConfig("app", "stream", "us-east-1", "worker-1").WithMaxLeasesForWorker(1)
 	w, _ := newAcquireWorker(cfg, []string{"s1", "s2", "s3"}, nil, false)
 
-	assert.Len(t, w.acquireLeases(), 1)
+	assert.Len(t, w.acquireLeases(t.Context(), t.Context()), 1)
 }
 
 func TestAcquireLeases_OwnLeasesCountTowardsTheShare(t *testing.T) {
@@ -84,7 +85,7 @@ func TestAcquireLeases_OwnLeasesCountTowardsTheShare(t *testing.T) {
 	w.shardStatus["s1"].SetLeaseOwner("worker-1")
 	w.consumers = map[string]bool{"s1": true}
 
-	got := w.acquireLeases()
+	got := w.acquireLeases(t.Context(), t.Context())
 
 	require.Len(t, got, 1, "share 2, already consuming 1")
 	assert.NotEqual(t, "s1", got[0].ID)
@@ -100,7 +101,7 @@ func TestAcquireLeases_RetakesOwnLeasesWithoutAConsumer(t *testing.T) {
 	w.shardStatus["s1"].SetLeaseOwner("worker-1")
 	w.consumers = map[string]bool{"s3": true}
 
-	got := w.acquireLeases()
+	got := w.acquireLeases(t.Context(), t.Context())
 
 	assert.Len(t, got, 2)
 	assert.ElementsMatch(t, []string{"s1", "s2"}, cp.leased)
@@ -113,17 +114,17 @@ func TestAcquireLeases_SkipsShardsBeingConsumed(t *testing.T) {
 	w.consumers = map[string]bool{}
 
 	w.setConsuming("s1", true)
-	assert.Empty(t, w.acquireLeases())
+	assert.Empty(t, w.acquireLeases(t.Context(), t.Context()))
 
 	w.setConsuming("s1", false)
-	assert.Len(t, w.acquireLeases(), 1)
+	assert.Len(t, w.acquireLeases(t.Context(), t.Context()), 1)
 }
 
 func TestAcquireLeases_SkipsClosedShards(t *testing.T) {
 	w, cp := newAcquireWorker(nil, []string{"s1", "s2"}, nil, false)
 	cp.store["s1"].checkpoint = chk.ShardEnd
 
-	got := w.acquireLeases()
+	got := w.acquireLeases(t.Context(), t.Context())
 
 	require.Len(t, got, 1)
 	assert.Equal(t, "s2", got[0].ID)
@@ -183,9 +184,9 @@ type fakeCheckpointer struct {
 	lost []string
 }
 
-func (f *fakeCheckpointer) Init() error                               { return nil }
-func (f *fakeCheckpointer) CheckpointSequence(*par.ShardStatus) error { return nil }
-func (f *fakeCheckpointer) FetchCheckpoint(s *par.ShardStatus) error {
+func (f *fakeCheckpointer) Init(context.Context) error                                 { return nil }
+func (f *fakeCheckpointer) CheckpointSequence(context.Context, *par.ShardStatus) error { return nil }
+func (f *fakeCheckpointer) FetchCheckpoint(ctx context.Context, s *par.ShardStatus) error {
 	row, ok := f.store[s.ID]
 	if !ok {
 		return chk.ErrSequenceIDNotFound
@@ -199,7 +200,7 @@ func (f *fakeCheckpointer) FetchCheckpoint(s *par.ShardStatus) error {
 	s.SetCheckpoint(row.checkpoint)
 	return nil
 }
-func (f *fakeCheckpointer) GetLease(s *par.ShardStatus, worker string) error {
+func (f *fakeCheckpointer) GetLease(ctx context.Context, s *par.ShardStatus, worker string) error {
 	if f.store == nil {
 		return nil
 	}
@@ -217,10 +218,10 @@ func (f *fakeCheckpointer) GetLease(s *par.ShardStatus, worker string) error {
 	f.leased = append(f.leased, s.ID)
 	return nil
 }
-func (f *fakeCheckpointer) RemoveLeaseInfo(string) error         { return nil }
-func (f *fakeCheckpointer) RemoveLeaseOwner(string) error        { return nil }
-func (f *fakeCheckpointer) GetLeaseOwner(string) (string, error) { return "", nil }
-func (f *fakeCheckpointer) ClaimShard(s *par.ShardStatus, w string) error {
+func (f *fakeCheckpointer) RemoveLeaseInfo(context.Context, string) error         { return nil }
+func (f *fakeCheckpointer) RemoveLeaseOwner(context.Context, string) error        { return nil }
+func (f *fakeCheckpointer) GetLeaseOwner(context.Context, string) (string, error) { return "", nil }
+func (f *fakeCheckpointer) ClaimShard(ctx context.Context, s *par.ShardStatus, w string) error {
 	if f.lostClaims[s.ID] {
 		f.lost = append(f.lost, s.ID)
 		return chk.ErrLeaseNotAcquired{Cause: "lease changed"}
@@ -229,7 +230,7 @@ func (f *fakeCheckpointer) ClaimShard(s *par.ShardStatus, w string) error {
 	s.SetClaimRequest(w)
 	return nil
 }
-func (f *fakeCheckpointer) ListActiveWorkers(shards map[string]*par.ShardStatus) (map[string][]*par.ShardStatus, error) {
+func (f *fakeCheckpointer) ListActiveWorkers(ctx context.Context, shards map[string]*par.ShardStatus) (map[string][]*par.ShardStatus, error) {
 	workers := map[string][]*par.ShardStatus{}
 	for _, s := range shards {
 		if s.GetCheckpoint() == chk.ShardEnd || s.GetLeaseOwner() == "" {
@@ -292,7 +293,7 @@ func TestRebalance_UnallocatedShardSkipsStealingWithoutError(t *testing.T) {
 		ownedShard("s1", "worker-2"), ownedShard("s2", "worker-2"),
 		ownedShard("s3", "worker-2"), ownedShard("s4", ""))
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Empty(t, cp.claims)
 }
 
@@ -302,7 +303,7 @@ func TestRebalance_StealsFromTheBusiestWorkerWhenAllShardsAreAllocated(t *testin
 		ownedShard("s1", "worker-2"), ownedShard("s2", "worker-2"),
 		ownedShard("s3", "worker-2"), ownedShard("s4", "worker-2"))
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Len(t, cp.claims, 2, "4 shards over 2 workers: the whole share in one pass")
 }
 
@@ -314,7 +315,7 @@ func TestRebalance_ClosedShardsDoNotCountAsUnallocated(t *testing.T) {
 		ownedShard("s1", "worker-2"), ownedShard("s2", "worker-2"),
 		ownedShard("s3", "worker-2"), ownedShard("s4", "worker-2"), closed)
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Len(t, cp.claims, 2)
 }
 
@@ -331,7 +332,7 @@ func TestAcquireLeases_LeavesAShardClaimedByAnotherWorkerToTheClaimer(t *testing
 	w, cp := newAcquireWorker(cfg, []string{"s1"}, nil, false)
 	cp.store = releasedClaimedShard("worker-3")
 
-	assert.Empty(t, w.acquireLeases())
+	assert.Empty(t, w.acquireLeases(t.Context(), t.Context()))
 	assert.Empty(t, cp.leased)
 }
 
@@ -340,7 +341,7 @@ func TestAcquireLeases_ClaimerTakesTheShardItClaimed(t *testing.T) {
 	w, cp := newAcquireWorker(cfg, []string{"s1"}, nil, false)
 	cp.store = releasedClaimedShard("worker-1")
 
-	assert.Len(t, w.acquireLeases(), 1)
+	assert.Len(t, w.acquireLeases(t.Context(), t.Context()), 1)
 	assert.Equal(t, []string{"s1"}, cp.leased)
 }
 
@@ -354,7 +355,7 @@ func TestRebalance_ClaimsTheWholeShareInOnePassFromTheBusiestWorkers(t *testing.
 		ownedShards("worker-3", "s5", "s6", "s7"),
 		ownedShards("worker-4", "s8", "s9", "s10"))...)
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Len(t, cp.claims, 2, "share = floor(10 / 4) = 2")
 	assert.Equal(t, map[string]int{"worker-2": 2}, claimedFrom(w, cp), "worker-2 goes from 4 to 2; workers 3 and 4 keep 3")
 }
@@ -365,7 +366,7 @@ func TestRebalance_NeverTakesAWorkerBelowItsShare(t *testing.T) {
 		ownedShards("worker-2", "s1", "s2", "s3", "s4", "s5"),
 		ownedShards("worker-3", "s6", "s7"))...)
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Equal(t, map[string]int{"worker-2": 2}, claimedFrom(w, cp), "share = floor(7 / 3) = 2; worker-3 is at it")
 }
 
@@ -382,7 +383,7 @@ func TestRebalance_DoesNotOscillateWhenTheShardsDontDivideEvenly(t *testing.T) {
 		w.setConsuming(s.ID, true)
 	}
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Empty(t, cp.claims, "2/3/3/2 is balanced")
 }
 
@@ -392,7 +393,7 @@ func TestRebalance_CountsLivePendingClaims(t *testing.T) {
 	shards[0].SetClaimRequest("worker-1")
 	w := newRebalanceWorker(cp, shards...)
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Len(t, cp.claims, 1, "share 2, one claim already pending")
 	assert.NotContains(t, cp.claims, "s1")
 	assert.Equal(t, 2, w.livePendingClaims())
@@ -411,7 +412,7 @@ func TestRebalance_ExpiredClaimDoesNotCount(t *testing.T) {
 	w := newRebalanceWorker(cp, shards...)
 	require.Equal(t, 0, w.livePendingClaims())
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Empty(t, cp.claims, "s1 is free (expired lease): the lease path takes it, no stealing")
 }
 
@@ -420,10 +421,10 @@ func TestRebalance_MaxLeasesToStealAtOneTimeCapsClaimsInFlight(t *testing.T) {
 	w := newRebalanceWorker(cp, ownedShards("worker-2", "s1", "s2", "s3", "s4", "s5", "s6")...)
 	w.kclConfig.MaxLeasesToStealAtOneTime = 2
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Len(t, cp.claims, 2, "share 3, but at most 2 in flight")
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Len(t, cp.claims, 2, "both still pending: no new claim")
 }
 
@@ -432,7 +433,7 @@ func TestRebalance_RespectsMaxLeasesForWorker(t *testing.T) {
 	w := newRebalanceWorker(cp, ownedShards("worker-2", "s1", "s2", "s3", "s4")...)
 	w.kclConfig.MaxLeasesForWorker = 1
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Len(t, cp.claims, 1)
 }
 
@@ -444,7 +445,7 @@ func TestRebalance_SkipsShardsClaimedByAnotherWorker(t *testing.T) {
 	shards[0].SetClaimRequest("worker-3")
 	w := newRebalanceWorker(cp, shards...)
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.NotContains(t, cp.claims, "s1")
 	assert.Len(t, cp.claims, 2, "share 3 of 6; worker-2 keeps at least 3 of the 5 not claimed yet")
 }
@@ -463,7 +464,7 @@ func TestRebalance_TriesAnotherShardWhenAClaimIsLost(t *testing.T) {
 		cp := &fakeCheckpointer{lostClaims: map[string]bool{"s1": true}}
 		w := newRebalanceWorker(cp, ownedShards("worker-2", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8")...)
 
-		require.NoError(t, w.rebalance())
+		require.NoError(t, w.rebalance(t.Context()))
 		require.NotContains(t, cp.claims, "s1")
 		if len(cp.lost) == 0 {
 			require.Len(t, cp.claims, 4, "share 4 of 8: s1 not tried, worker-2 gives 4")
@@ -483,7 +484,7 @@ func TestRebalance_ExpiredLeaseCountsAsFreeNotAsAWorker(t *testing.T) {
 	shards[3].SetLeaseTimeout(time.Now().Add(-time.Minute))
 	w := newRebalanceWorker(cp, shards...)
 
-	require.NoError(t, w.rebalance())
+	require.NoError(t, w.rebalance(t.Context()))
 	assert.Empty(t, cp.claims, "s4 is free: acquireLeases takes it first")
 }
 
