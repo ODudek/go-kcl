@@ -156,7 +156,8 @@ func TestFanOutSubscriptionEnds(t *testing.T) {
 		e.awaitDelivery("", e.sent)
 		w.shutdown()
 
-		if got := w.wire.count("SubscribeToShard") - subscriptions; got != 2 {
+		// AWS may refuse a subscription at first; the emulator doesn't.
+		if got := w.wire.count("SubscribeToShard") - subscriptions; got < 2 || got > 2 && !onAWS() {
 			t.Errorf("%d new subscriptions, want one per shard", got)
 		}
 		e.checkDelivery()
@@ -169,6 +170,7 @@ func TestFanOutSubscriptionEnds(t *testing.T) {
 // start together find only leases that expired long ago. They must not take
 // shards from each other that one of them has just leased.
 func TestStartTogetherAfterALongDowntime(t *testing.T) {
+	emulatorOnly(t)
 	t.Parallel()
 	forEach(t, polling, func(t *testing.T, s setup) {
 		const claimTimeout = 100 * time.Millisecond

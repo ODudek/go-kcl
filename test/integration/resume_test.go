@@ -106,7 +106,7 @@ func TestStreamARN(t *testing.T) {
 	t.Parallel()
 	forEach(t, []setup{dynamoPolling, dynamoFanOut}, func(t *testing.T, s setup) {
 		e := newEnv(t, s, 2)
-		stream, err := e.kc.DescribeStreamSummary(t.Context(), &kinesis.DescribeStreamSummaryInput{StreamName: aws.String(streamName)})
+		stream, err := e.kc.DescribeStreamSummary(t.Context(), &kinesis.DescribeStreamSummaryInput{StreamName: aws.String(e.stream)})
 		if err != nil {
 			t.Fatal(err)
 		}

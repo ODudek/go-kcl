@@ -13,7 +13,23 @@ KCL_LOG=debug go test -race -run TestFailover .   # failed tests show the worker
 
 This is a module of its own, because stratus needs a newer Go than go-kcl supports and brings many
 dependencies. A `replace` points it at the go-kcl in this checkout. When go-kcl's own dependencies
-change, run `go mod tidy` here as well. The tests in `../` need real AWS credentials (`make aws-test`).
+change, run `go mod tidy` here as well.
+
+## On real AWS
+
+```sh
+KCL_TEST_AWS_REGION=eu-west-1 make aws-test       # from the root of the repository
+```
+
+runs the same tests on AWS, with the SDK's default credentials (`AWS_PROFILE`, for example). Redis has no
+part in it, and `TestStartTogetherAfterALongDowntime` is skipped, since it depends on calls being instant.
+
+- Every test creates a stream, and a lease table of the same name, and deletes both. All names start with
+  `go-kcl-test-`. An interrupted run can leave some behind: delete them, they cost money.
+- [aws-policy.json](aws-policy.json) is an IAM policy with just the permissions needed, for those names only.
+- Expect 10 to 20 minutes, as creating and resharding a stream takes AWS up to a minute, and a cost of a few
+  dollars, mostly for shard hours. The account needs room for about 20 shards.
+- A stream in another AWS account is not covered. `TestStreamARN` uses an ARN within the account.
 
 ## What is covered
 

@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2027-01-02
+
+Updates dependencies. The library's own code is unchanged.
+
+### Changed
+
+- Updated the AWS SDK for Go v2 to 1.51.2 (Kinesis client 1.60.3, DynamoDB 1.76.3, CloudWatch 1.79.3), `smithy-go` to 1.32.0 and `prometheus/common` to 0.75.0.
+- `make aws-test` runs the integration tests on real AWS, in the region `KCL_TEST_AWS_REGION` names, with streams and lease tables they create and delete. See [test/integration](test/integration/README.md#on-real-aws). Before, it ran the tests in `test`, some of which couldn't pass.
+
 ## [1.0.0] - 2026-12-24
 
 See [Migrating to 1.0](README.md#migrating-to-10).
