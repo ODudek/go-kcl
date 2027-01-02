@@ -38,8 +38,9 @@ integration-test: ## - run the worker against an in-process AWS emulator (no aws
 	@ cd test/integration && go test -mod=mod -count=1 -race -parallel 16 -timeout 5m ./...
 
 .PHONY: aws-test
-aws-test: ## - execute go test command for the tests against real AWS (aws credentials needed)
-	@ go test -v -cover -race ./test
+aws-test: ## - run the integration tests on real AWS, which costs money (KCL_TEST_AWS_REGION and aws credentials needed)
+	@ test -n "$$KCL_TEST_AWS_REGION" || { echo "set KCL_TEST_AWS_REGION, for example to eu-west-1"; exit 1; }
+	@ cd test/integration && go test -mod=mod -v -count=1 -race -parallel 4 -timeout 40m ./...
 
 .PHONY: scan
 scan: ## - execute static code analysis

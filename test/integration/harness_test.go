@@ -41,15 +41,16 @@ import (
 	"github.com/ODudek/go-kcl/logger"
 )
 
-const (
-	streamName = "orders"
-	appName    = "orders-app"
-
-	// patience is how long a condition may take to become true. It is far
-	// more than any takes when the library works, so a slow machine does not
-	// fail a test; a test that fails takes this long.
-	patience = 20 * time.Second
-)
+// patience is how long a condition may take to become true. It is far more
+// than any takes when the library works, so a slow machine does not fail a
+// test; a test that fails takes this long. AWS needs up to a minute to create
+// or reshard a stream.
+var patience = func() time.Duration {
+	if onAWS() {
+		return 3 * time.Minute
+	}
+	return 20 * time.Second
+}()
 
 var testCredentials = credentials.NewStaticCredentialsProvider("test", "test", "")
 
@@ -84,6 +85,9 @@ var (
 // forEach runs a test once per setup, in parallel.
 func forEach(t *testing.T, setups []setup, test func(t *testing.T, s setup)) {
 	t.Helper()
+	if onAWS() {
+		setups = awsSetups(setups)
+	}
 	for _, s := range setups {
 		t.Run(s.String(), func(t *testing.T) {
 			t.Parallel()
@@ -92,15 +96,19 @@ func forEach(t *testing.T, setups []setup, test func(t *testing.T, s setup)) {
 	}
 }
 
-// env is what one test runs in: an emulator of its own with one stream, the
-// producer that writes to it, and the timeline of its workers' processors.
+// env is what one test runs in: an emulator of its own (or AWS) with one
+// stream, the producer that writes to it, and the timeline of its workers'
+// processors.
 type env struct {
 	t     *testing.T
 	setup setup
-	srv   *stratustest.Server
+	srv   *stratustest.Server // nil on AWS
 	redis *miniredis.Miniredis
-	kc    *kinesis.Client // the test's own client, never held back or cut off
-	rec   *recorder
+
+	region, stream, app string
+
+	kc  *kinesis.Client // the test's own client, never held back or cut off
+	rec *recorder
 
 	observer chk.Checkpointer // reads the leases, for the test itself
 
@@ -110,21 +118,28 @@ type env struct {
 
 func newEnv(t *testing.T, s setup, shards int) *env {
 	t.Helper()
-	e := &env{t: t, setup: s, srv: stratustest.Start(t), rec: &recorder{}, next: map[string]int{}}
+	e := &env{t: t, setup: s, rec: &recorder{}, next: map[string]int{}}
 	if s.redis {
 		e.redis = miniredis.RunT(t)
 	}
-	e.kc = kinesis.New(kinesis.Options{
-		Region:       stratustest.Region,
-		BaseEndpoint: aws.String(e.srv.URL),
-		Credentials:  testCredentials,
-	})
+	if onAWS() {
+		e.useAWS()
+	} else {
+		e.region, e.stream, e.app = stratustest.Region, "orders", "orders-app"
+		e.srv = stratustest.Start(t)
+		e.kc = kinesis.New(kinesis.Options{
+			Region:       e.region,
+			BaseEndpoint: aws.String(e.srv.URL),
+			Credentials:  testCredentials,
+		})
+	}
 	if _, err := e.kc.CreateStream(t.Context(), &kinesis.CreateStreamInput{
-		StreamName: aws.String(streamName),
+		StreamName: aws.String(e.stream),
 		ShardCount: aws.Int32(int32(shards)),
 	}); err != nil {
 		t.Fatalf("CreateStream: %v", err)
 	}
+	e.awaitActive()
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("timeline of the record processors:\n%s", e.rec)
@@ -155,11 +170,13 @@ type workerOptions struct {
 // The lease lasts long enough (10s, the default) that a slow machine does not
 // lose one by accident: a test about losing leases shortens it.
 func (e *env) newConfig(id string) *config.KinesisClientLibConfiguration {
-	cfg := config.NewKinesisClientLibConfigWithCredential(appName, streamName, stratustest.Region, id,
-		testCredentials).
-		WithKinesisEndpoint(e.srv.URL).
-		WithDynamoDBEndpoint(e.srv.URL).
-		WithInitialPositionInStream(config.TRIM_HORIZON).
+	cfg := config.NewKinesisClientLibConfig(e.app, e.stream, e.region, id)
+	if e.srv != nil {
+		cfg = config.NewKinesisClientLibConfigWithCredential(e.app, e.stream, e.region, id, testCredentials).
+			WithKinesisEndpoint(e.srv.URL).
+			WithDynamoDBEndpoint(e.srv.URL)
+	}
+	cfg.WithInitialPositionInStream(config.TRIM_HORIZON).
 		WithShardSyncIntervalMillis(400).
 		WithLeaseAcquisitionIntervalMillis(200).
 		WithIdleTimeBetweenReadsInMillis(250). // more would exceed the 5 reads per second the consumer allows itself
@@ -369,7 +386,7 @@ func (e *env) put(n int) []record {
 func (e *env) putData(key string, data []byte, wanted ...string) {
 	e.t.Helper()
 	out, err := e.kc.PutRecord(e.t.Context(), &kinesis.PutRecordInput{
-		StreamName: aws.String(streamName), PartitionKey: aws.String(key), Data: data,
+		StreamName: aws.String(e.stream), PartitionKey: aws.String(key), Data: data,
 	})
 	if err != nil {
 		e.t.Fatalf("PutRecord: %v", err)
@@ -384,7 +401,7 @@ func (e *env) putData(key string, data []byte, wanted ...string) {
 // shards lists every shard of the stream, closed ones included, oldest first.
 func (e *env) shards() []types.Shard {
 	e.t.Helper()
-	out, err := e.kc.ListShards(context.WithoutCancel(e.t.Context()), &kinesis.ListShardsInput{StreamName: aws.String(streamName)})
+	out, err := e.kc.ListShards(context.WithoutCancel(e.t.Context()), &kinesis.ListShardsInput{StreamName: aws.String(e.stream)})
 	if err != nil {
 		e.t.Fatalf("ListShards: %v", err)
 	}
@@ -413,10 +430,11 @@ func (e *env) split(shard string) []string {
 	mid := new(big.Int).Add(lo, hi)
 	mid.Rsh(mid, 1)
 	if _, err := e.kc.SplitShard(e.t.Context(), &kinesis.SplitShardInput{
-		StreamName: aws.String(streamName), ShardToSplit: aws.String(shard), NewStartingHashKey: aws.String(mid.String()),
+		StreamName: aws.String(e.stream), ShardToSplit: aws.String(shard), NewStartingHashKey: aws.String(mid.String()),
 	}); err != nil {
 		e.t.Fatalf("SplitShard: %v", err)
 	}
+	e.awaitActive()
 	return e.childrenOf(shard)
 }
 
@@ -425,10 +443,11 @@ func (e *env) split(shard string) []string {
 func (e *env) merge(a, b string) []string {
 	e.t.Helper()
 	if _, err := e.kc.MergeShards(e.t.Context(), &kinesis.MergeShardsInput{
-		StreamName: aws.String(streamName), ShardToMerge: aws.String(a), AdjacentShardToMerge: aws.String(b),
+		StreamName: aws.String(e.stream), ShardToMerge: aws.String(a), AdjacentShardToMerge: aws.String(b),
 	}); err != nil {
 		e.t.Fatalf("MergeShards: %v", err)
 	}
+	e.awaitActive()
 	return e.childrenOf(a)
 }
 
