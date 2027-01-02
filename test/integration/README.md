@@ -15,22 +15,6 @@ This is a module of its own, because stratus needs a newer Go than go-kcl suppor
 dependencies. A `replace` points it at the go-kcl in this checkout. When go-kcl's own dependencies
 change, run `go mod tidy` here as well.
 
-## On real AWS
-
-```sh
-KCL_TEST_AWS_REGION=eu-west-1 make aws-test       # from the root of the repository
-```
-
-runs the same tests on AWS, with the SDK's default credentials (`AWS_PROFILE`, for example). Redis has no
-part in it, and `TestStartTogetherAfterALongDowntime` is skipped, since it depends on calls being instant.
-
-- Every test creates a stream, and a lease table of the same name, and deletes both. All names start with
-  `go-kcl-test-`. An interrupted run can leave some behind: delete them, they cost money.
-- [aws-policy.json](aws-policy.json) is an IAM policy with just the permissions needed, for those names only.
-- Expect 10 to 20 minutes, as creating and resharding a stream takes AWS up to a minute, and a cost of a few
-  dollars, mostly for shard hours. The account needs room for about 20 shards.
-- A stream in another AWS account is not covered. `TestStreamARN` uses an ARN within the account.
-
 ## What is covered
 
 Most tests run on DynamoDB and Redis, each with polling and with enhanced fan-out.
@@ -47,9 +31,11 @@ Most tests run on DynamoDB and Redis, each with polling and with enhanced fan-ou
 | `TestLatestOnReshardedStream` | a new `LATEST` application gets new records only |
 | `TestLaterTrimHorizonLeavesHistoryAlone` | changing `LATEST` to `TRIM_HORIZON` later does not replay what was written before |
 | `TestFailover` | another worker takes over from one that is cut off from AWS and Redis |
-| `TestLeaseStealing` | a worker that joins takes half of the shards |
+| `TestLeaseStealing` | a worker that joins takes half of the shards, also when `MaxLeasesForWorker` left one unread |
 | `TestStartTogetherAfterALongDowntime` | workers that start together after a long downtime do not take fresh leases from each other |
 | `TestSlowProcessorKeepsItsShard` | a `ProcessRecords` longer than the lease does not lose the shard |
+| `TestFanOutConsumerARN` | a fan-out consumer that the application registered itself |
+| `TestMetrics` | the monitoring service is told of every record, lease and shutdown |
 | `TestFanOutSubscriptionEnds` | the worker subscribes again when Kinesis ends a subscription |
 
 ## Adding a test

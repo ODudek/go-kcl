@@ -106,7 +106,7 @@ func TestStreamARN(t *testing.T) {
 	t.Parallel()
 	forEach(t, []setup{dynamoPolling, dynamoFanOut}, func(t *testing.T, s setup) {
 		e := newEnv(t, s, 2)
-		stream, err := e.kc.DescribeStreamSummary(t.Context(), &kinesis.DescribeStreamSummaryInput{StreamName: aws.String(e.stream)})
+		stream, err := e.kc.DescribeStreamSummary(t.Context(), &kinesis.DescribeStreamSummaryInput{StreamName: aws.String(streamName)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -120,6 +120,42 @@ func TestStreamARN(t *testing.T) {
 		e.checkNoRedelivery()
 		if n := w.wire.count("DescribeStream"); n != 0 {
 			t.Errorf("the worker looked the stream up by its name %d times", n)
+		}
+	})
+}
+
+// The application registers the fan-out consumer and gives the worker its ARN.
+// The worker reads through it, and neither looks it up nor registers another.
+func TestFanOutConsumerARN(t *testing.T) {
+	t.Parallel()
+	forEach(t, []setup{dynamoFanOut}, func(t *testing.T, s setup) {
+		e := newEnv(t, s, 2)
+		stream, err := e.kc.DescribeStreamSummary(t.Context(), &kinesis.DescribeStreamSummaryInput{StreamName: aws.String(streamName)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		arn := stream.StreamDescriptionSummary.StreamARN
+		consumer, err := e.kc.RegisterStreamConsumer(t.Context(), &kinesis.RegisterStreamConsumerInput{
+			StreamARN: arn, ConsumerName: aws.String("registered-by-the-application"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := e.startWorker(workerOptions{id: "worker", config: func(cfg *config.KinesisClientLibConfiguration) {
+			cfg.WithEnhancedFanOutConsumerARN(*consumer.Consumer.ConsumerARN)
+		}})
+		e.awaitDelivery("", e.put(3))
+		w.shutdown()
+
+		e.checkDelivery()
+		e.checkNoRedelivery()
+		for _, call := range []string{"DescribeStreamConsumer", "RegisterStreamConsumer"} {
+			if n := w.wire.count(call); n != 0 {
+				t.Errorf("the worker called %s %d times", call, n)
+			}
+		}
+		if w.wire.count("SubscribeToShard") == 0 {
+			t.Error("the worker did not subscribe")
 		}
 	})
 }
