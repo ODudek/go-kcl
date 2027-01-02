@@ -37,11 +37,6 @@ test: build-common ## - execute go test command for unit and mocked tests
 integration-test: ## - run the worker against an in-process AWS emulator (no aws credentials, no docker)
 	@ cd test/integration && go test -mod=mod -count=1 -race -parallel 16 -timeout 5m ./...
 
-.PHONY: aws-test
-aws-test: ## - run the integration tests on real AWS, which costs money (KCL_TEST_AWS_REGION and aws credentials needed)
-	@ test -n "$$KCL_TEST_AWS_REGION" || { echo "set KCL_TEST_AWS_REGION, for example to eu-west-1"; exit 1; }
-	@ cd test/integration && go test -mod=mod -v -count=1 -race -parallel 4 -timeout 40m ./...
-
 .PHONY: scan
 scan: ## - execute static code analysis
 	@ gosec -fmt=sarif -out=results.sarif -exclude-dir=internal -exclude-dir=vendor -severity=high ./...

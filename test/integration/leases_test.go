@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,51 +52,75 @@ func TestFailover(t *testing.T) {
 	})
 }
 
-// A second worker joins one that holds every shard and takes over half of
-// them, while records keep coming. None is lost.
+// A second worker joins one that holds every shard, or as many as it may, and
+// the shards end up shared evenly, while records keep coming. None is lost.
 func TestLeaseStealing(t *testing.T) {
 	t.Parallel()
-	forEach(t, polling, func(t *testing.T, s setup) {
-		e := newEnv(t, s, 4)
-		stealing := func(cfg *config.KinesisClientLibConfiguration) {
-			cfg.WithLeaseStealing(true).
-				WithLeaseStealingIntervalMillis(400).
-				WithLeaseSyncingIntervalMillis(200).
-				WithLeaseRefreshWaitTime(400)
-		}
-		first := e.startWorker(workerOptions{id: "first", config: stealing})
-		e.awaitDelivery("first", e.put(2))
+	const shards = 4
+	for _, limit := range []struct {
+		name      string
+		maxLeases int
+		alone     int // the shards the first worker holds before the second joins
+	}{
+		{"no lease limit", config.DefaultMaxLeasesForWorker, shards},
+		{"three leases at most", 3, 3},
+	} {
+		t.Run(limit.name, func(t *testing.T) {
+			t.Parallel()
+			forEach(t, polling, func(t *testing.T, s setup) {
+				e := newEnv(t, s, shards)
+				stealing := func(cfg *config.KinesisClientLibConfiguration) {
+					cfg.WithLeaseStealing(true).
+						WithMaxLeasesForWorker(limit.maxLeases).
+						WithLeaseStealingIntervalMillis(400).
+						WithLeaseSyncingIntervalMillis(200).
+						WithLeaseRefreshWaitTime(400)
+				}
+				held := func() map[string]int {
+					n := map[string]int{}
+					for _, owner := range e.leaseOwners() {
+						n[owner]++
+					}
+					return n
+				}
+				first := e.startWorker(workerOptions{id: "first", config: stealing})
+				e.put(2)
+				e.await(fmt.Sprintf("the first worker to hold %d shards", limit.alone), func() bool {
+					return held()["first"] == limit.alone
+				})
+				e.awaitShardSyncs(first, 3)
+				if n := held()["first"]; n != limit.alone {
+					t.Fatalf("the first worker holds %d shards, want %d", n, limit.alone)
+				}
 
-		second := e.startWorker(workerOptions{id: "second", config: stealing})
-		var evenSince time.Time
-		e.await("each worker to hold two shards, for a second", func() bool {
-			e.put(1)
-			held := map[string]int{}
-			for _, owner := range e.leaseOwners() {
-				held[owner]++
-			}
-			if held["first"] != 2 || held["second"] != 2 {
-				evenSince = time.Time{}
-				return false
-			}
-			if evenSince.IsZero() {
-				evenSince = time.Now()
-			}
-			return time.Since(evenSince) > time.Second
+				second := e.startWorker(workerOptions{id: "second", config: stealing})
+				var evenSince time.Time
+				e.await("each worker to hold two shards, for a second", func() bool {
+					e.put(1)
+					if n := held(); n["first"] != 2 || n["second"] != 2 {
+						evenSince = time.Time{}
+						return false
+					}
+					if evenSince.IsZero() {
+						evenSince = time.Now()
+					}
+					return time.Since(evenSince) > time.Second
+				})
+				e.awaitDelivery("", e.sent)
+				first.shutdown()
+				second.shutdown()
+
+				e.checkDelivery()
+				e.checkNoRedelivery()
+				if len(e.rec.delivered("second")) == 0 {
+					t.Error("the second worker got no records")
+				}
+				if e.rec.find(func(ev event) bool { return ev.worker == "first" && ev.reason == kcl.ZOMBIE }) < 0 {
+					t.Error("the first worker handed no shard over")
+				}
+			})
 		})
-		e.awaitDelivery("", e.put(2))
-		first.shutdown()
-		second.shutdown()
-
-		e.checkDelivery()
-		e.checkNoRedelivery()
-		if len(e.rec.delivered("second")) == 0 {
-			t.Error("the second worker got no records")
-		}
-		if e.rec.find(func(ev event) bool { return ev.worker == "first" && ev.reason == kcl.ZOMBIE }) < 0 {
-			t.Error("the first worker handed no shard over")
-		}
-	})
+	}
 }
 
 // A record processor takes longer than the lease lasts. The worker keeps
@@ -156,8 +181,7 @@ func TestFanOutSubscriptionEnds(t *testing.T) {
 		e.awaitDelivery("", e.sent)
 		w.shutdown()
 
-		// AWS may refuse a subscription at first; the emulator doesn't.
-		if got := w.wire.count("SubscribeToShard") - subscriptions; got < 2 || got > 2 && !onAWS() {
+		if got := w.wire.count("SubscribeToShard") - subscriptions; got != 2 {
 			t.Errorf("%d new subscriptions, want one per shard", got)
 		}
 		e.checkDelivery()
@@ -170,7 +194,6 @@ func TestFanOutSubscriptionEnds(t *testing.T) {
 // start together find only leases that expired long ago. They must not take
 // shards from each other that one of them has just leased.
 func TestStartTogetherAfterALongDowntime(t *testing.T) {
-	emulatorOnly(t)
 	t.Parallel()
 	forEach(t, polling, func(t *testing.T, s setup) {
 		const claimTimeout = 100 * time.Millisecond

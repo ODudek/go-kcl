@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2027-01-02
+
+No test uses AWS any more. The library's own code is unchanged.
+
+### Removed
+
+- The tests in `test` that needed an AWS account, `make aws-test`, and running the integration tests on real AWS, which 1.0.1 added. All tests run against an emulator in the test process, without credentials or network access.
+
+### Added
+
+- Integration tests for what only the removed tests covered: lease stealing with `MaxLeasesForWorker`, a fan-out consumer given by its ARN, and the metrics a worker reports.
+
 ## [1.0.1] - 2027-01-02
 
 Updates dependencies. The library's own code is unchanged.
